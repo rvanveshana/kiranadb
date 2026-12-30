@@ -83,7 +83,7 @@ zig build -Doptimize=ReleaseFast
 zig build test
 
 # Run KiranaLang VM & Native AOT test suites
-$env:KIRANA_LIB_DIRS = "bindings/kirana"
+$env:KIRANA_LIB_DIRS = "lib"
 kirana run tests/orm_async_test.krn
 kirana run tests/automigrate_test.krn
 kirana run tests/blob_cache_test.krn

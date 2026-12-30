@@ -11,7 +11,7 @@ KiranaDB is engineered to deliver **zero-jank desktop UI responsiveness** and **
 | **Prepared Statements (`Stmt`)** | `src/stmt.zig` | Safe parameterized binding (`int`, `float`, `text`, `blob`, `null`) and typed row extraction |
 | **Binary `BlobCache`** | `src/blob_cache.zig` | Dedicated SQLite WAL table for binary frames/thumbnails with SQL-driven LRU eviction |
 | **Stable C ABI** | `src/c_api.zig`, `include/kiranadb.h` | Flat `extern "c"` exports callable from KiranaLang FFI, Python `ctypes`, C, Rust, or Zig |
-| **Async Kirana ORM** | `bindings/kirana/kiranadb/` | Pure-async `Database`, `Model`, `Field`, lazy `QuerySet`, `AutoMigrator`, and `BlobCache` |
+| **Async Kirana ORM** | `lib/kiranadb/` | Pure-async `Database`, `Model`, `Field`, lazy `QuerySet`, `AutoMigrator`, and `BlobCache` |
 
 ## 2. WAL Concurrency (1 Writer + N Concurrent Readers)
 
