@@ -1,14 +1,19 @@
-﻿{
-  "name": "KiranaDB",
-  "version": "v0.1.0",
-  "versions": ["v0.1.0", "latest"],
-  "description": "Pure-Async Django-Style ORM, Auto-Migration & SQLite BlobCache for KiranaLang.",
-  "repoUrl": "https://github.com/rvanveshana/kiranadb",
-  "baseUrl": "https://rvanveshana.github.io/kiranadb",
-  "docsDir": "docs",
-  "sources": ["lib"],
-  "outDir": "site",
-  "accent": "#3b82f6",
-  "customCssPath": "",
-  "customFooterHtml": "KiranaDB · Built with KiranaDoc"
+{
+    "name":  "KiranaDB",
+    "version":  "v0.1",
+    "versions":  [
+                     "latest",
+                     "v0.1"
+                 ],
+    "versionGranularity":  "minor",
+    "description":  "Pure-async Django-style SQLite ORM, auto-migrations \u0026 zero-copy BlobCache for KiranaLang.",
+    "repoUrl":  "https://github.com/rvanveshana/kiranadb",
+    "baseUrl":  "https://rvanveshana.github.io/kiranadb",
+    "docsDir":  "docs",
+    "sources":  [
+                    "lib"
+                ],
+    "outDir":  "site",
+    "accent":  "#0ea5e9",
+    "customFooterHtml":  "Built with KiranaDoc \u0026middot; Author: Ravikirana Byadarahalli \u0026middot; Sponsored by \u003ca href=\"https://rvanveshana.com\" target=\"_blank\" rel=\"noopener\"\u003eRV Anveshana\u003c/a\u003e"
 }

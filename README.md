@@ -1,5 +1,9 @@
 # KiranaDB — Pure-Async Django-Style SQLite ORM, Auto-Migrations & Zero-Copy BlobCache
 
+[![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-14b8a6.svg)](https://rvanveshana.github.io/kiranadb/) [![Sponsor: RV Anveshana](https://img.shields.io/badge/sponsor-RV%20Anveshana-8b5cf6.svg)](https://rvanveshana.com)
+
+**Author:** Ravikirana Byadarahalli · **Sponsor:** [RV Anveshana](https://rvanveshana.com) · **[Documentation & API Reference](https://rvanveshana.github.io/kiranadb/)**
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Engine: SQLite 3.55.0 WAL](https://img.shields.io/badge/SQLite-3.55.0%20WAL-0ea5e9.svg)](docs/architecture.md)
 [![Runtime: KiranaLang VM + AOT](https://img.shields.io/badge/KiranaLang-VM%20%2B%20Native%20AOT-10b981.svg)](https://rvanveshana.github.io/kiranalang/)
@@ -99,3 +103,12 @@ kirana run tests/blob_cache_test.krn
 - [KiranaONNX](https://github.com/rvanveshana/kiranaonnx) — Local GPU/CPU ONNX Runtime bridge & `ModelHub`
 - [KiranaVec](https://github.com/rvanveshana/kiranavec) — Pure-Kirana AOT vector similarity search & burst clustering
 - [kproc](https://github.com/rvanveshana/kproc) — Zero-dependency interactive OS process control
+
+---
+
+## Documentation, Author & Sponsor
+
+- **Documentation & API Reference**: [https://rvanveshana.github.io/kiranadb/](https://rvanveshana.github.io/kiranadb/)
+- **Author**: Ravikirana Byadarahalli
+- **Sponsored by**: **[RV Anveshana](https://rvanveshana.com)** ([https://rvanveshana.com](https://rvanveshana.com))
+- **License**: MIT
