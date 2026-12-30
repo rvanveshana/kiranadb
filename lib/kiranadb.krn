@@ -1,5 +1,9 @@
 # kirana: language=en
-# kiranadb.krn — Public Pure-Async Django-Style ORM, Auto-Migration & BlobCache API.
+## kiranadb — Pure-Async Django-Style ORM, Auto-Migration Engine & SQLite BlobCache.
+##
+## Provides typed model fields (`IntField`, `TextField`, `FloatField`, `BoolField`,
+## `JsonField`, `ForeignKey`), WAL-mode concurrent reader pools, zero-downtime
+## `auto_migrate()`, and high-speed binary thumbnail caching (`BlobCache`).
 
 from kiranadb.driver import SqliteDriver, open_driver, open_driver_sync
 from kiranadb.fields import (

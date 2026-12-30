@@ -1,0 +1,14 @@
+﻿{
+  "name": "KiranaDB",
+  "version": "v0.1.0",
+  "versions": ["v0.1.0", "latest"],
+  "description": "Pure-Async Django-Style ORM, Auto-Migration & SQLite BlobCache for KiranaLang.",
+  "repoUrl": "https://github.com/rvanveshana/kiranadb",
+  "baseUrl": "https://rvanveshana.github.io/kiranadb",
+  "docsDir": "docs",
+  "sources": ["lib"],
+  "outDir": "site",
+  "accent": "#3b82f6",
+  "customCssPath": "",
+  "customFooterHtml": "KiranaDB · Built with KiranaDoc"
+}
