@@ -1,0 +1,219 @@
+# kirana: language=en
+# kiranadb/driver.krn — Low-level thread-safe SQLite3 WAL pool driver with pure-async methods.
+
+from kirana.ffi import (
+    close as ffi_close, ptr_is_null, ptr_release,
+    call_cstr_0, call_void_ptr, call_ptr_i64, call_ptr_i64_i64,
+    call_ptr_cstr_i64, call_ptr_cstr_ptr, call_ptr_cstr_i64_i64,
+    call_ptr_i64_cstr_i64, call_ptr_i64_cstr_ret, call_ptr_i64_buf_i64,
+    call_ptr_i64_f64_i64, call_ptr_i64_f64_ret, call_ptr_cstr_ret
+)
+from kirana.buffers import bytes_alloc
+from kiranadb.loader import load_native
+
+def _bind_param(lib: int, stmt: int, idx: int, val):
+    if val is none:
+        return call_ptr_i64_i64(lib, "kdb_bind_null", stmt, idx, 0)
+    t = type(val)
+    if t == "bool":
+        b = 1 if val else 0
+        return call_ptr_i64_i64(lib, "kdb_bind_int", stmt, idx, b)
+    if t == "int":
+        return call_ptr_i64_i64(lib, "kdb_bind_int", stmt, idx, val)
+    if t == "float":
+        return call_ptr_i64_f64_i64(lib, "kdb_bind_double", stmt, idx, val)
+    if t == "buffer":
+        return call_ptr_i64_buf_i64(lib, "kdb_bind_blob", stmt, idx, val)
+    return call_ptr_i64_cstr_i64(lib, "kdb_bind_text", stmt, idx, str(val))
+
+def _read_col(lib: int, stmt: int, col: int):
+    ct = call_ptr_i64_i64(lib, "kdb_column_type", stmt, col, 0)
+    if ct == 1:
+        return call_ptr_i64_i64(lib, "kdb_column_int", stmt, col, 0)
+    if ct == 2:
+        return call_ptr_i64_f64_ret(lib, "kdb_column_double", stmt, col)
+    if ct == 3:
+        return call_ptr_i64_cstr_ret(lib, "kdb_column_text", stmt, col)
+    if ct == 4:
+        sz = call_ptr_i64_i64(lib, "kdb_column_bytes", stmt, col, 0)
+        buf = bytes_alloc(sz)
+        if sz > 0:
+            call_ptr_i64_buf_i64(lib, "kdb_column_blob", stmt, col, buf)
+        return buf
+    return none
+
+class SqliteDriver:
+    def __init__(lib: int, handle: int, path: str):
+        self.lib = lib
+        self.handle = handle
+        self.path = path
+        self.closed = false
+
+    def version() -> str:
+        return call_cstr_0(self.lib, "kdb_version")
+
+    def last_error() -> str:
+        return call_ptr_cstr_ret(self.lib, "kdb_last_error", self.handle)
+
+    def exec_sync(sql: str) -> int:
+        rc = call_ptr_cstr_i64(self.lib, "kdb_exec", self.handle, sql)
+        if rc < 0:
+            raise "KiranaDB SQL error: " + self.last_error() + " | SQL: " + sql
+        return rc
+
+    def query_sync(sql: str, params) -> list:
+        stmt = call_ptr_cstr_ptr(self.lib, "kdb_prepare", self.handle, sql)
+        if ptr_is_null(stmt):
+            raise "KiranaDB prepare error: " + self.last_error() + " | SQL: " + sql
+        rows = []
+        try:
+            if params != none:
+                i = 0
+                n = params.length()
+                while i < n:
+                    rc = _bind_param(self.lib, stmt, i + 1, params[i])
+                    if rc < 0:
+                        raise "KiranaDB bind error at param " + str(i + 1)
+                    i = i + 1
+            col_count = call_ptr_i64(self.lib, "kdb_column_count", stmt)
+            col_names = []
+            c = 0
+            while c < col_count:
+                col_names.append(call_ptr_i64_cstr_ret(self.lib, "kdb_column_name", stmt, c))
+                c = c + 1
+            while true:
+                st = call_ptr_i64(self.lib, "kdb_step", stmt)
+                if st == 0:
+                    break
+                if st < 0:
+                    raise "KiranaDB step error: " + self.last_error()
+                row = {}
+                c = 0
+                while c < col_count:
+                    row[col_names[c]] = _read_col(self.lib, stmt, c)
+                    c = c + 1
+                rows.append(row)
+        finally:
+            call_void_ptr(self.lib, "kdb_finalize", stmt)
+            ptr_release(stmt)
+        return rows
+
+    def execute_sync(sql: str, params) -> dict:
+        stmt = call_ptr_cstr_ptr(self.lib, "kdb_prepare", self.handle, sql)
+        if ptr_is_null(stmt):
+            raise "KiranaDB prepare error: " + self.last_error() + " | SQL: " + sql
+        try:
+            if params != none:
+                i = 0
+                n = params.length()
+                while i < n:
+                    rc = _bind_param(self.lib, stmt, i + 1, params[i])
+                    if rc < 0:
+                        raise "KiranaDB bind error at param " + str(i + 1)
+                    i = i + 1
+            st = call_ptr_i64(self.lib, "kdb_step", stmt)
+            if st < 0:
+                raise "KiranaDB execute error: " + self.last_error()
+        finally:
+            call_void_ptr(self.lib, "kdb_finalize", stmt)
+            ptr_release(stmt)
+        return {
+            "changes": call_ptr_i64(self.lib, "kdb_changes", self.handle),
+            "last_rowid": call_ptr_i64(self.lib, "kdb_last_insert_rowid", self.handle)
+        }
+
+    def execute_many_sync(sql: str, param_rows: list) -> int:
+        self.exec_sync("BEGIN IMMEDIATE;")
+        total = 0
+        try:
+            stmt = call_ptr_cstr_ptr(self.lib, "kdb_prepare", self.handle, sql)
+            if ptr_is_null(stmt):
+                raise "KiranaDB prepare error: " + self.last_error()
+            try:
+                for params in param_rows:
+                    call_ptr_i64(self.lib, "kdb_reset", stmt)
+                    i = 0
+                    n = params.length()
+                    while i < n:
+                        _bind_param(self.lib, stmt, i + 1, params[i])
+                        i = i + 1
+                    st = call_ptr_i64(self.lib, "kdb_step", stmt)
+                    if st < 0:
+                        raise "KiranaDB bulk step error: " + self.last_error()
+                    total = total + 1
+            finally:
+                call_void_ptr(self.lib, "kdb_finalize", stmt)
+                ptr_release(stmt)
+            self.exec_sync("COMMIT;")
+        except e:
+            try:
+                self.exec_sync("ROLLBACK;")
+            except _:
+                pass
+            raise e
+        return total
+
+    def close_sync():
+        if not self.closed:
+            call_void_ptr(self.lib, "kdb_close", self.handle)
+            ptr_release(self.handle)
+            self.closed = true
+        return none
+
+    # --- Pure-Async Public API (non-blocking worker execution) ---
+
+    def exec(sql: str):
+        return async _drv_exec_sync(self, sql)
+
+    def query(sql: str, params = none):
+        return async _drv_query_sync(self, sql, params)
+
+    def fetch_one(sql: str, params = none):
+        return async _fetch_one_sync(self, sql, params)
+
+    def execute(sql: str, params = none):
+        return async _drv_execute_sync(self, sql, params)
+
+    def execute_many(sql: str, param_rows: list):
+        return async _drv_execute_many_sync(self, sql, param_rows)
+
+    def checkpoint():
+        return async _drv_checkpoint_sync(self)
+
+    def close():
+        return async _drv_close_sync(self)
+
+def _drv_exec_sync(drv: SqliteDriver, sql: str) -> int:
+    return drv.exec_sync(sql)
+
+def _drv_query_sync(drv: SqliteDriver, sql: str, params) -> list:
+    return drv.query_sync(sql, params)
+
+def _drv_execute_sync(drv: SqliteDriver, sql: str, params) -> dict:
+    return drv.execute_sync(sql, params)
+
+def _drv_execute_many_sync(drv: SqliteDriver, sql: str, param_rows: list) -> int:
+    return drv.execute_many_sync(sql, param_rows)
+
+def _drv_checkpoint_sync(drv: SqliteDriver) -> int:
+    return call_ptr_i64(drv.lib, "kdb_checkpoint", drv.handle)
+
+def _drv_close_sync(drv: SqliteDriver):
+    return drv.close_sync()
+
+def _fetch_one_sync(drv: SqliteDriver, sql: str, params):
+    rows = drv.query_sync(sql, params)
+    if rows.length() == 0:
+        return none
+    return rows[0]
+
+def open_driver_sync(path: str, readers: int, lib_path: str) -> SqliteDriver:
+    lib = load_native(lib_path)
+    handle = call_ptr_cstr_i64_i64(lib, "kdb_open", path, readers, 0)
+    if ptr_is_null(handle):
+        ffi_close(lib)
+        raise "KiranaDB failed to open database: " + path
+    return SqliteDriver(lib, handle, path)
+
+def open_driver(path: str, readers: int = 4, lib_path: str = ""):
+    return async open_driver_sync(path, readers, lib_path)

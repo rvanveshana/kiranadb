@@ -1,0 +1,48 @@
+# kirana: language=en
+# tests/blob_cache_test.krn — Zero-copy async SQLite WAL LRU BlobCache verification.
+
+from kirana.buffers import bytes_alloc, fill, get
+from kiranadb import open_blob_cache
+
+def assert_eq(a, b):
+    if a != b:
+        raise "assert_eq failed: " + str(a) + " != " + str(b)
+
+def assert_true(cond):
+    if not cond:
+        raise "assert_true failed"
+
+cache = await open_blob_cache(":memory:", 64)
+
+b1 = bytes_alloc(128)
+fill(b1, 11)
+b2 = bytes_alloc(128)
+fill(b2, 22)
+b3 = bytes_alloc(128)
+fill(b3, 33)
+
+assert_eq(await cache.put("img:1:320", b1), 128)
+assert_eq(await cache.put("img:2:320", b2), 128)
+assert_eq(await cache.put("img:3:320", b3), 128)
+
+assert_true(await cache.has("img:1:320"))
+assert_true(not (await cache.has("img:missing")))
+
+# Touch img:1 so img:2 becomes least-recently-used
+got = await cache.fetch("img:1:320")
+assert_true(got != none)
+assert_eq(__kirana_buf_len(got), 128)
+assert_eq(get(got, 0), 11)
+
+st = await cache.stats()
+assert_eq(st["count"], 3)
+assert_eq(st["bytes"], 384)
+
+evicted = await cache.evict_lru(256)
+assert_eq(evicted, 1)
+assert_true(not (await cache.has("img:2:320")))
+assert_true(await cache.has("img:1:320"))
+assert_true(await cache.has("img:3:320"))
+
+await cache.close()
+print("blob_cache_test: PASS")

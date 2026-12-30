@@ -1,0 +1,108 @@
+# kirana: language=en
+# kiranadb/blob_cache.krn — Pure-async zero-copy SQLite WAL LRU BlobCache.
+
+from kirana.ffi import (
+    close as ffi_close, ptr_is_null, ptr_release,
+    call_void_ptr, call_ptr_cstr_i64, call_ptr_cstr_i64_i64,
+    call_ptr_cstr_buf_i64, call_ptr_i64_i64
+)
+from kirana.buffers import bytes_alloc
+from kiranadb.loader import load_native
+
+class BlobCache:
+    def __init__(lib: int, handle: int, path: str, max_mb: int):
+        self.lib = lib
+        self.handle = handle
+        self.path = path
+        self.max_mb = max_mb
+        self.closed = false
+
+    def put_sync(key: str, buf) -> int:
+        rc = call_ptr_cstr_buf_i64(self.lib, "kdb_cache_put", self.handle, key, buf)
+        if rc < 0:
+            raise "BlobCache put failed for key: " + key
+        return rc
+
+    def get_sync(key: str):
+        sz = call_ptr_cstr_i64(self.lib, "kdb_cache_size", self.handle, key)
+        if sz < 0:
+            return none
+        buf = bytes_alloc(sz)
+        got = call_ptr_cstr_buf_i64(self.lib, "kdb_cache_get", self.handle, key, buf)
+        if got < 0:
+            return none
+        return buf
+
+    def stats_sync() -> dict:
+        return {
+            "count": call_ptr_i64_i64(self.lib, "kdb_cache_stats", self.handle, 0, 0),
+            "bytes": call_ptr_i64_i64(self.lib, "kdb_cache_stats", self.handle, 1, 0)
+        }
+
+    def close_sync():
+        if not self.closed:
+            call_void_ptr(self.lib, "kdb_cache_close", self.handle)
+            ptr_release(self.handle)
+            self.closed = true
+        return none
+
+    # --- Pure-Async Public API ---
+
+    def put(key: str, buf):
+        return async _cache_put_sync(self, key, buf)
+
+    def fetch(key: str):
+        return async _cache_get_sync(self, key)
+
+    def size(key: str):
+        return async _cache_size_sync(self, key)
+
+    def has(key: str):
+        return async _cache_has_sync(self, key)
+
+    def delete(key: str):
+        return async _cache_del_sync(self, key)
+
+    def evict_lru(max_bytes: int = -1):
+        return async _cache_evict_sync(self, max_bytes)
+
+    def stats():
+        return async _cache_stats_sync(self)
+
+    def close():
+        return async _cache_close_sync(self)
+
+def _cache_put_sync(cache: BlobCache, key: str, buf) -> int:
+    return cache.put_sync(key, buf)
+
+def _cache_get_sync(cache: BlobCache, key: str):
+    return cache.get_sync(key)
+
+def _cache_size_sync(cache: BlobCache, key: str) -> int:
+    return call_ptr_cstr_i64(cache.lib, "kdb_cache_size", cache.handle, key)
+
+def _cache_has_sync(cache: BlobCache, key: str) -> bool:
+    return call_ptr_cstr_i64(cache.lib, "kdb_cache_size", cache.handle, key) >= 0
+
+def _cache_del_sync(cache: BlobCache, key: str) -> int:
+    return call_ptr_cstr_i64(cache.lib, "kdb_cache_delete", cache.handle, key)
+
+def _cache_evict_sync(cache: BlobCache, max_bytes: int) -> int:
+    return call_ptr_i64_i64(cache.lib, "kdb_cache_evict", cache.handle, max_bytes, 0)
+
+def _cache_stats_sync(cache: BlobCache) -> dict:
+    return cache.stats_sync()
+
+def _cache_close_sync(cache: BlobCache):
+    return cache.close_sync()
+
+def _open_cache_sync(path: str, max_mb: int, lib_path: str) -> BlobCache:
+    lib = load_native(lib_path)
+    handle = call_ptr_cstr_i64_i64(lib, "kdb_cache_open", path, max_mb, 0)
+    if ptr_is_null(handle):
+        ffi_close(lib)
+        raise "BlobCache failed to open: " + path
+    return BlobCache(lib, handle, path, max_mb)
+
+def open_blob_cache(path: str, max_mb: int = 512, lib_path: str = ""):
+    return async _open_cache_sync(path, max_mb, lib_path)

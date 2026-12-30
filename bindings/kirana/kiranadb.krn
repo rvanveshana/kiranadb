@@ -1,0 +1,111 @@
+# kirana: language=en
+# kiranadb.krn — Public Pure-Async Django-Style ORM, Auto-Migration & BlobCache API.
+
+from kiranadb.driver import SqliteDriver, open_driver, open_driver_sync
+from kiranadb.fields import (
+    Field as _Field, IntField as _IntField, FloatField as _FloatField,
+    TextField as _TextField, BoolField as _BoolField, BlobField as _BlobField,
+    JsonField as _JsonField, DateTimeField as _DateTimeField, ForeignKey as _ForeignKey
+)
+from kiranadb.model import ModelSpec, Record, define_model as _define_model
+from kiranadb.queryset import QuerySet
+from kiranadb.migrator import plan_migrations as _plan_migrations, auto_migrate as _auto_migrate, migration_history as _migration_history
+from kiranadb.blob_cache import BlobCache, open_blob_cache as _open_blob_cache
+
+def IntField(primary_key: bool = false, auto_increment: bool = false,
+             nullable: bool = false, unique: bool = false, index: bool = false,
+             default = none):
+    return _IntField(primary_key, auto_increment, nullable, unique, index, default)
+
+def FloatField(nullable: bool = false, unique: bool = false, index: bool = false,
+               default = none):
+    return _FloatField(nullable, unique, index, default)
+
+def TextField(primary_key: bool = false, nullable: bool = false, unique: bool = false,
+              index: bool = false, default = none):
+    return _TextField(primary_key, nullable, unique, index, default)
+
+def BoolField(nullable: bool = false, index: bool = false, default = false):
+    return _BoolField(nullable, index, default)
+
+def BlobField(nullable: bool = true):
+    return _BlobField(nullable)
+
+def JsonField(nullable: bool = false, default = none):
+    return _JsonField(nullable, default)
+
+def DateTimeField(nullable: bool = false, index: bool = false, default = 0):
+    return _DateTimeField(nullable, index, default)
+
+def ForeignKey(ref_table: str, ref_col: str = "id", kind: str = "text",
+               nullable: bool = true, index: bool = true, on_delete: str = "SET NULL"):
+    return _ForeignKey(ref_table, ref_col, kind, nullable, index, on_delete)
+
+def define_model(table: str, fields: dict, composite_indexes: list = none):
+    return _define_model(table, fields, composite_indexes)
+
+def open_blob_cache(path: str, max_mb: int = 512, lib_path: str = ""):
+    return _open_blob_cache(path, max_mb, lib_path)
+
+class Database:
+    def __init__(driver: SqliteDriver):
+        self.driver = driver
+
+    def version() -> str:
+        return self.driver.version()
+
+    def objects(spec: ModelSpec) -> QuerySet:
+        return QuerySet(self, spec)
+
+    def exec(sql: str):
+        return self.driver.exec(sql)
+
+    def query(sql: str, params = none):
+        return self.driver.query(sql, params)
+
+    def fetch_one(sql: str, params = none):
+        return self.driver.fetch_one(sql, params)
+
+    def execute(sql: str, params = none):
+        return self.driver.execute(sql, params)
+
+    def execute_many(sql: str, param_rows: list):
+        return self.driver.execute_many(sql, param_rows)
+
+    def atomic(fn):
+        return async _atomic_sync(self, fn)
+
+    def plan_migrations(models: list):
+        return _plan_migrations(self, models)
+
+    def auto_migrate(models: list, allow_destructive: bool = false, dry_run: bool = false):
+        return _auto_migrate(self, models, allow_destructive, dry_run)
+
+    def migration_history():
+        return _migration_history(self)
+
+    def checkpoint():
+        return self.driver.checkpoint()
+
+    def close():
+        return self.driver.close()
+
+def _atomic_sync(db: Database, fn):
+    db.driver.exec_sync("BEGIN IMMEDIATE;")
+    try:
+        res = fn(db)
+        db.driver.exec_sync("COMMIT;")
+        return res
+    except e:
+        try:
+            db.driver.exec_sync("ROLLBACK;")
+        except _:
+            pass
+        raise e
+
+def _open_db_sync(path: str, readers: int, lib_path: str) -> Database:
+    drv = open_driver_sync(path, readers, lib_path)
+    return Database(drv)
+
+def open_db(path: str, readers: int = 4, lib_path: str = ""):
+    return async _open_db_sync(path, readers, lib_path)

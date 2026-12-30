@@ -1,0 +1,188 @@
+# kirana: language=en
+# kiranadb/migrator.krn — Django-style Pure-Async Auto-Migration Engine.
+# Introspects live SQLite schema (sqlite_master, PRAGMA table_info, PRAGMA index_list),
+# computes diffs, safely applies DDL/rebuilds in a transaction, and logs in _kiranadb_migrations.
+
+from kirana.time import now_ms
+from kiranadb.model import ModelSpec
+
+def _ensure_history_table(drv):
+    drv.exec_sync(
+        'CREATE TABLE IF NOT EXISTS "_kiranadb_migrations" ('
+        + '"id" INTEGER PRIMARY KEY AUTOINCREMENT, '
+        + '"name" TEXT UNIQUE NOT NULL, '
+        + '"sql" TEXT NOT NULL, '
+        + '"applied_at" INTEGER NOT NULL);'
+    )
+
+def _existing_tables(drv) -> dict:
+    rows = drv.query_sync("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';", none)
+    out = {}
+    for r in rows:
+        out[r["name"]] = true
+    return out
+
+def _table_columns(drv, table: str) -> dict:
+    rows = drv.query_sync('PRAGMA table_info("' + table + '");', none)
+    out = {}
+    for r in rows:
+        out[r["name"]] = {
+            "type": str(r["type"]).upper(),
+            "notnull": r["notnull"] != 0,
+            "pk": r["pk"] != 0,
+            "dflt": r["dflt_value"]
+        }
+    return out
+
+def _table_indexes(drv, table: str) -> dict:
+    rows = drv.query_sync('PRAGMA index_list("' + table + '");', none)
+    out = {}
+    for r in rows:
+        out[r["name"]] = true
+    return out
+
+def _index_ddl(table: str, idx: dict) -> str:
+    cols = []
+    for c in idx["columns"]:
+        cols.append('"' + c + '"')
+    u = "UNIQUE " if idx["unique"] else ""
+    return 'CREATE ' + u + 'INDEX IF NOT EXISTS "' + idx["name"] + '" ON "' + table + '" (' + ", ".join(cols) + ");"
+
+def _build_rebuild_ops(spec: ModelSpec, live_cols: dict) -> list:
+    tmp = "__kdb_tmp_" + spec.table
+    shared = []
+    for name in spec.field_names:
+        if live_cols.contains(name):
+            shared.append('"' + name + '"')
+    ops = [
+        {"kind": "rebuild_table", "table": spec.table, "destructive": false, "sql": 'DROP TABLE IF EXISTS "' + tmp + '";'},
+        {"kind": "rebuild_table", "table": spec.table, "destructive": false, "sql": spec.create_table_sql(tmp)}
+    ]
+    if shared.length() > 0:
+        col_list = ", ".join(shared)
+        ops.append({
+            "kind": "rebuild_copy",
+            "table": spec.table,
+            "destructive": false,
+            "sql": 'INSERT INTO "' + tmp + '" (' + col_list + ') SELECT ' + col_list + ' FROM "' + spec.table + '";'
+        })
+    ops.append({"kind": "rebuild_swap", "table": spec.table, "destructive": false, "sql": 'DROP TABLE "' + spec.table + '";'})
+    ops.append({"kind": "rebuild_swap", "table": spec.table, "destructive": false, "sql": 'ALTER TABLE "' + tmp + '" RENAME TO "' + spec.table + '";'})
+    for idx in spec.index_specs():
+        ops.append({"kind": "create_index", "table": spec.table, "destructive": false, "sql": _index_ddl(spec.table, idx)})
+    return ops
+
+def _compute_plan_sync(drv, models: list) -> dict:
+    _ensure_history_table(drv)
+    tables = _existing_tables(drv)
+    ops = []
+    warnings = []
+    for spec in models:
+        if not tables.contains(spec.table):
+            ops.append({"kind": "create_table", "table": spec.table, "destructive": false, "sql": spec.create_table_sql()})
+            for idx in spec.index_specs():
+                ops.append({"kind": "create_index", "table": spec.table, "destructive": false, "sql": _index_ddl(spec.table, idx)})
+            continue
+
+        live_cols = _table_columns(drv, spec.table)
+        live_idxs = _table_indexes(drv, spec.table)
+        needs_rebuild = false
+        dropped_cols = []
+
+        for lname in live_cols.keys():
+            if not spec.has_field(lname):
+                dropped_cols.append(lname)
+
+        for fname in spec.field_names:
+            f = spec.field(fname)
+            if live_cols.contains(fname):
+                lc = live_cols[fname]
+                if lc["type"] != f.sql_type() or lc["pk"] != f.primary_key:
+                    needs_rebuild = true
+            else:
+                if f.primary_key or f.unique or (not f.nullable and not f.has_default):
+                    needs_rebuild = true
+
+        if dropped_cols.length() > 0:
+            for dc in dropped_cols:
+                warnings.append("Column '" + spec.table + "." + dc + "' removed from model (requires allow_destructive=true)")
+            ops.append({
+                "kind": "drop_columns",
+                "table": spec.table,
+                "columns": dropped_cols,
+                "destructive": true,
+                "rebuild_ops": _build_rebuild_ops(spec, live_cols),
+                "sql": "-- destructive rebuild of " + spec.table + " dropping: " + ", ".join(dropped_cols)
+            })
+        elif needs_rebuild:
+            for rop in _build_rebuild_ops(spec, live_cols):
+                ops.append(rop)
+        else:
+            for fname in spec.field_names:
+                if not live_cols.contains(fname):
+                    f = spec.field(fname)
+                    ops.append({
+                        "kind": "add_column",
+                        "table": spec.table,
+                        "destructive": false,
+                        "sql": 'ALTER TABLE "' + spec.table + '" ADD COLUMN ' + f.column_ddl(fname) + ";"
+                    })
+            for idx in spec.index_specs():
+                if not live_idxs.contains(idx["name"]):
+                    ops.append({"kind": "create_index", "table": spec.table, "destructive": false, "sql": _index_ddl(spec.table, idx)})
+
+    return {"operations": ops, "warnings": warnings}
+
+def _apply_migrations_sync(drv, models: list, allow_destructive: bool, dry_run: bool) -> dict:
+    plan = _compute_plan_sync(drv, models)
+    ops = plan["operations"]
+    applied_sql = []
+    skipped = []
+    if dry_run or ops.length() == 0:
+        return {"applied": applied_sql, "skipped": skipped, "warnings": plan["warnings"], "plan": ops}
+
+    drv.exec_sync("PRAGMA foreign_keys=OFF;")
+    drv.exec_sync("BEGIN IMMEDIATE;")
+    try:
+        for op in ops:
+            if op["destructive"]:
+                if not allow_destructive:
+                    skipped.append(op["sql"])
+                    continue
+                for rop in op["rebuild_ops"]:
+                    drv.exec_sync(rop["sql"])
+                    applied_sql.append(rop["sql"])
+            else:
+                drv.exec_sync(op["sql"])
+                applied_sql.append(op["sql"])
+
+        if applied_sql.length() > 0:
+            ts = now_ms()
+            mig_name = "auto_" + str(ts) + "_" + str(applied_sql.length())
+            drv.execute_sync(
+                'INSERT INTO "_kiranadb_migrations" ("name", "sql", "applied_at") VALUES (?, ?, ?);',
+                [mig_name, "\n".join(applied_sql), ts]
+            )
+        drv.exec_sync("COMMIT;")
+    except e:
+        try:
+            drv.exec_sync("ROLLBACK;")
+        except _:
+            pass
+        drv.exec_sync("PRAGMA foreign_keys=ON;")
+        raise e
+    drv.exec_sync("PRAGMA foreign_keys=ON;")
+    return {"applied": applied_sql, "skipped": skipped, "warnings": plan["warnings"], "plan": ops}
+
+def plan_migrations(db, models: list):
+    return async _compute_plan_sync(db.driver, models)
+
+def auto_migrate(db, models: list, allow_destructive: bool = false, dry_run: bool = false):
+    return async _apply_migrations_sync(db.driver, models, allow_destructive, dry_run)
+
+def migration_history(db):
+    return async _history_sync(db.driver)
+
+def _history_sync(drv) -> list:
+    _ensure_history_table(drv)
+    return drv.query_sync('SELECT id, name, sql, applied_at FROM "_kiranadb_migrations" ORDER BY id ASC;', none)

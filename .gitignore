@@ -1,0 +1,9 @@
+zig-out/
+.zig-cache/
+*.db
+*.db-wal
+*.db-shm
+*.exe
+*.pdb
+*.lib
+.idea/

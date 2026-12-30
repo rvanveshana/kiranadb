@@ -1,0 +1,146 @@
+# kirana: language=en
+# kiranadb/model.krn — ModelSpec schema definition and ORM Record instances.
+
+from kiranadb.fields import Field
+
+class ModelSpec:
+    def __init__(table: str, fields: dict, composite_indexes: list = none):
+        self.table = table
+        self.fields = fields
+        self.field_names = fields.keys()
+        self.composite_indexes = composite_indexes if composite_indexes != none else []
+        self.pk_name = "id"
+        for name in self.field_names:
+            f = fields[name]
+            if f.primary_key:
+                self.pk_name = name
+                break
+
+    def field(name: str) -> Field:
+        return self.fields[name]
+
+    def has_field(name: str) -> bool:
+        return self.fields.contains(name)
+
+    def create_table_sql(table_override: str = "") -> str:
+        tbl = table_override if table_override != "" else self.table
+        defs = []
+        for name in self.field_names:
+            f = self.fields[name]
+            defs.append(f.column_ddl(name))
+        return 'CREATE TABLE IF NOT EXISTS "' + tbl + '" (' + ", ".join(defs) + ");"
+
+    def index_specs() -> list:
+        out = []
+        for name in self.field_names:
+            f = self.fields[name]
+            if f.index and not f.primary_key and not f.unique:
+                idx_name = "idx_" + self.table + "_" + name
+                out.append({"name": idx_name, "columns": [name], "unique": false})
+        for cols in self.composite_indexes:
+            idx_name = "idx_" + self.table + "_" + "_".join(cols)
+            out.append({"name": idx_name, "columns": cols, "unique": false})
+        return out
+
+    def hydrate(row: dict) -> Record:
+        data = {}
+        for name in self.field_names:
+            if row.contains(name):
+                data[name] = self.fields[name].from_db(row[name])
+            else:
+                data[name] = self.fields[name].default
+        return Record(self, data)
+
+    def prepare_insert(data: dict) -> dict:
+        cols = []
+        vals = []
+        for name in self.field_names:
+            f = self.fields[name]
+            if data.contains(name):
+                cols.append(name)
+                vals.append(f.to_db(data[name]))
+            elif f.primary_key and f.auto_increment:
+                continue
+            elif f.has_default:
+                cols.append(name)
+                vals.append(f.to_db(f.default))
+            elif f.nullable:
+                cols.append(name)
+                vals.append(none)
+            else:
+                raise "KiranaDB missing required field '" + name + "' on model '" + self.table + "'"
+        return {"cols": cols, "vals": vals}
+
+class Record:
+    def __init__(spec: ModelSpec, data: dict):
+        self.spec = spec
+        self.data = data
+
+    def get(name: str, fallback = none):
+        if self.data.contains(name):
+            return self.data[name]
+        return fallback
+
+    def set(name: str, value):
+        if not self.spec.has_field(name):
+            raise "Unknown field '" + name + "' on model '" + self.spec.table + "'"
+        self.data[name] = value
+        return self
+
+    def pk():
+        return self.data.get(self.spec.pk_name)
+
+    def to_dict() -> dict:
+        out = {}
+        for k in self.data.keys():
+            out[k] = self.data[k]
+        return out
+
+    def save(db):
+        return async _save_record_sync(db, self)
+
+    def delete(db):
+        return async _delete_record_sync(db, self)
+
+def _save_record_sync(db, rec: Record) -> Record:
+    spec = rec.spec
+    pk_name = spec.pk_name
+    pk_val = rec.pk()
+    if pk_val != none:
+        sets = []
+        params = []
+        for name in spec.field_names:
+            if name == pk_name:
+                continue
+            if rec.data.contains(name):
+                sets.append('"' + name + '" = ?')
+                params.append(spec.fields[name].to_db(rec.data[name]))
+        params.append(spec.fields[pk_name].to_db(pk_val))
+        sql = 'UPDATE "' + spec.table + '" SET ' + ", ".join(sets) + ' WHERE "' + pk_name + '" = ?;'
+        res = db.driver.execute_sync(sql, params)
+        if res["changes"] > 0:
+            return rec
+    prep = spec.prepare_insert(rec.data)
+    qcols = []
+    phs = []
+    for c in prep["cols"]:
+        qcols.append('"' + c + '"')
+        phs.append("?")
+    sql = 'INSERT INTO "' + spec.table + '" (' + ", ".join(qcols) + ") VALUES (" + ", ".join(phs) + ");"
+    res = db.driver.execute_sync(sql, prep["vals"])
+    if pk_val is none and spec.fields[pk_name].auto_increment:
+        rec.data[pk_name] = res["last_rowid"]
+    return rec
+
+def _delete_record_sync(db, rec: Record) -> int:
+    spec = rec.spec
+    pk_name = spec.pk_name
+    pk_val = rec.pk()
+    if pk_val is none:
+        return 0
+    sql = 'DELETE FROM "' + spec.table + '" WHERE "' + pk_name + '" = ?;'
+    res = db.driver.execute_sync(sql, [spec.fields[pk_name].to_db(pk_val)])
+    return res["changes"]
+
+def define_model(table: str, fields: dict, composite_indexes: list = none) -> ModelSpec:
+    return ModelSpec(table, fields, composite_indexes)

@@ -1,0 +1,106 @@
+# kirana: language=en
+# tests/orm_async_test.krn — Pure-async Django-style ORM, QuerySet, transactions, and bulk ops test.
+
+from kirana.buffers import from_string, to_string
+from kiranadb import (
+    open_db, define_model, IntField, FloatField, TextField,
+    BoolField, BlobField, JsonField, ForeignKey
+)
+
+def assert_eq(a, b):
+    if a != b:
+        raise "assert_eq failed: " + str(a) + " != " + str(b)
+
+def assert_true(cond):
+    if not cond:
+        raise "assert_true failed"
+
+Album = define_model("albums", {
+    "id": TextField(primary_key=true),
+    "name": TextField(unique=true, index=true),
+    "created_at": IntField(default=0)
+})
+
+Photo = define_model("photos", {
+    "id": TextField(primary_key=true),
+    "album_id": ForeignKey("albums", nullable=true, index=true),
+    "path": TextField(unique=true),
+    "status": IntField(default=0, index=true),
+    "sharpness": FloatField(default=0.0),
+    "favorite": BoolField(default=false),
+    "edits": JsonField(default={}),
+    "thumb": BlobField(nullable=true)
+})
+
+db = await open_db(":memory:", 2)
+mig = await db.auto_migrate([Album, Photo])
+assert_true(mig["applied"].length() >= 2)
+
+# Create Album & Photos asynchronously
+a1 = await db.objects(Album).create({"id": "alb_1", "name": "Wedding Ceremony", "created_at": 1700000000})
+assert_eq(a1.get("name"), "Wedding Ceremony")
+
+p1 = await db.objects(Photo).create({
+    "id": "p1",
+    "album_id": "alb_1",
+    "path": "/shoot/IMG_0001.CR3",
+    "status": 1,
+    "sharpness": 0.92,
+    "favorite": true,
+    "edits": {"exposure": 0.4, "lut": "Natural Studio"},
+    "thumb": from_string("WEBP_BYTES_01")
+})
+assert_eq(p1.pk(), "p1")
+
+# Bulk create inside one transaction
+inserted = await db.objects(Photo).bulk_create([
+    {"id": "p2", "album_id": "alb_1", "path": "/shoot/IMG_0002.CR3", "status": 1, "sharpness": 0.81, "favorite": false, "edits": {"exposure": -0.2}},
+    {"id": "p3", "album_id": "alb_1", "path": "/shoot/IMG_0003.CR3", "status": 2, "sharpness": 0.35, "favorite": false, "edits": {}},
+    {"id": "p4", "album_id": none, "path": "/shoot/IMG_0004.ARW", "status": 0, "sharpness": 0.77, "favorite": true, "edits": {"wb": 5600}}
+])
+assert_eq(inserted, 3)
+
+# Concurrent async queries via WAL pool
+t_count = db.objects(Photo).count()
+t_keepers = db.objects(Photo).filter("status", "=", 1).order_by("-sharpness").all()
+t_favs = db.objects(Photo).where_eq({"favorite": true}).order_by("id").all()
+t_arw = db.objects(Photo).filter("path", "contains", ".ARW").first()
+
+assert_eq(await t_count, 4)
+keepers = await t_keepers
+assert_eq(keepers.length(), 2)
+assert_eq(keepers[0].pk(), "p1")
+assert_eq(keepers[0].get("edits")["lut"], "Natural Studio")
+assert_eq(to_string(keepers[0].get("thumb")), "WEBP_BYTES_01")
+
+favs = await t_favs
+assert_eq(favs.length(), 2)
+assert_eq(favs[0].pk(), "p1")
+assert_eq(favs[1].pk(), "p4")
+
+arw = await t_arw
+assert_true(arw != none)
+assert_eq(arw.get("edits")["wb"], 5600)
+
+# Bulk update + instance save + delete
+changed = await db.objects(Photo).bulk_update(["p2", "p3"], {"status": 1})
+assert_eq(changed, 2)
+assert_eq(await db.objects(Photo).filter("status", "=", 1).count(), 3)
+
+p4_rec = await db.objects(Photo).by_pk("p4")
+p4_rec.set("status", 2)
+await p4_rec.save(db)
+assert_eq((await db.objects(Photo).by_pk("p4")).get("status"), 2)
+
+# Exclude & isnull filters
+orphan_count = await db.objects(Photo).filter("album_id", "isnull", true).count()
+assert_eq(orphan_count, 1)
+not_rejected = await db.objects(Photo).exclude("status", "=", 2).count()
+assert_eq(not_rejected, 3)
+
+deleted = await p4_rec.delete(db)
+assert_eq(deleted, 1)
+assert_eq(await db.objects(Photo).count(), 3)
+
+await db.close()
+print("orm_async_test: PASS")

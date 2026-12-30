@@ -1,0 +1,31 @@
+# kirana: language=en
+# kiranadb/loader.krn — Automatic cross-OS native kiranadb library discovery (VM & AOT safe).
+
+from kirana.ffi import open as ffi_open
+
+def load_native(explicit_path: str = "") -> int:
+    candidates = []
+    if explicit_path != "":
+        candidates.append(explicit_path)
+    env_p = __kirana_env("KIRANADB_LIB")
+    if env_p != none and str(env_p) != "":
+        candidates.append(str(env_p))
+    candidates.append("kiranadb.dll")
+    candidates.append("zig-out/bin/kiranadb.dll")
+    candidates.append("../kiranadb/zig-out/bin/kiranadb.dll")
+    candidates.append("../../kiranadb/zig-out/bin/kiranadb.dll")
+    candidates.append("bin/kiranadb.dll")
+    candidates.append("libkiranadb.so")
+    candidates.append("zig-out/lib/libkiranadb.so")
+    candidates.append("../kiranadb/zig-out/lib/libkiranadb.so")
+    candidates.append("libkiranadb.dylib")
+    candidates.append("zig-out/lib/libkiranadb.dylib")
+
+    for path in candidates:
+        try:
+            lib = ffi_open(path)
+            if lib >= 0:
+                return lib
+        except:
+            pass
+    raise "KiranaDB: could not locate kiranadb shared library (place kiranadb.dll next to the executable or in zig-out/bin/)"

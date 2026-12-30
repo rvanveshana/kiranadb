@@ -1,0 +1,271 @@
+# kirana: language=en
+# kiranadb/queryset.krn — Pure-async lazy chainable Django-style QuerySet.
+
+from kiranadb.model import ModelSpec, Record
+
+def _copy_list(src: list) -> list:
+    out = []
+    for x in src:
+        out.append(x)
+    return out
+
+class QuerySet:
+    def __init__(db, spec: ModelSpec, wheres: list = none, orders: list = none,
+                 lim: int = -1, off: int = 0, select_cols: list = none):
+        self.db = db
+        self.spec = spec
+        self.wheres = wheres if wheres != none else []
+        self.orders = orders if orders != none else []
+        self.limit_val = lim
+        self.offset_val = off
+        self.select_cols = select_cols if select_cols != none else []
+
+    def _clone(wheres: list, orders: list, lim: int, off: int, sel: list) -> QuerySet:
+        return QuerySet(self.db, self.spec, wheres, orders, lim, off, sel)
+
+    def filter(field: str, op: str, value) -> QuerySet:
+        if not self.spec.has_field(field):
+            raise "QuerySet unknown field '" + field + "' on '" + self.spec.table + "'"
+        w = _copy_list(self.wheres)
+        w.append({"field": field, "op": op, "val": value, "neg": false})
+        return self._clone(w, _copy_list(self.orders), self.limit_val, self.offset_val, _copy_list(self.select_cols))
+
+    def where_eq(pairs: dict) -> QuerySet:
+        qs = self
+        for k in pairs.keys():
+            qs = qs.filter(k, "=", pairs[k])
+        return qs
+
+    def exclude(field: str, op: str, value) -> QuerySet:
+        if not self.spec.has_field(field):
+            raise "QuerySet unknown field '" + field + "' on '" + self.spec.table + "'"
+        w = _copy_list(self.wheres)
+        w.append({"field": field, "op": op, "val": value, "neg": true})
+        return self._clone(w, _copy_list(self.orders), self.limit_val, self.offset_val, _copy_list(self.select_cols))
+
+    def order_by(field_spec: str) -> QuerySet:
+        desc = false
+        fname = field_spec
+        if field_spec.find("-") == 0:
+            desc = true
+            fname = field_spec[1:field_spec.length()]
+        if not self.spec.has_field(fname):
+            raise "QuerySet order_by unknown field '" + fname + "'"
+        o = _copy_list(self.orders)
+        o.append('"' + fname + '" ' + ("DESC" if desc else "ASC"))
+        return self._clone(_copy_list(self.wheres), o, self.limit_val, self.offset_val, _copy_list(self.select_cols))
+
+    def limit(n: int) -> QuerySet:
+        return self._clone(_copy_list(self.wheres), _copy_list(self.orders), n, self.offset_val, _copy_list(self.select_cols))
+
+    def offset(n: int) -> QuerySet:
+        return self._clone(_copy_list(self.wheres), _copy_list(self.orders), self.limit_val, n, _copy_list(self.select_cols))
+
+    def select(cols: list) -> QuerySet:
+        return self._clone(_copy_list(self.wheres), _copy_list(self.orders), self.limit_val, self.offset_val, _copy_list(cols))
+
+    def build_where() -> dict:
+        if self.wheres.length() == 0:
+            return {"sql": "", "params": []}
+        clauses = []
+        params = []
+        for cond in self.wheres:
+            col = '"' + cond["field"] + '"'
+            f = self.spec.field(cond["field"])
+            op = cond["op"].lower()
+            val = cond["val"]
+            expr = ""
+            if op == "isnull":
+                expr = col + (" IS NULL" if val else " IS NOT NULL")
+            elif op == "in":
+                phs = []
+                for item in val:
+                    phs.append("?")
+                    params.append(f.to_db(item))
+                if phs.length() == 0:
+                    expr = "1 = 0"
+                else:
+                    expr = col + " IN (" + ", ".join(phs) + ")"
+            elif op == "contains":
+                expr = col + " LIKE ?"
+                params.append("%" + str(val) + "%")
+            elif op == "startswith":
+                expr = col + " LIKE ?"
+                params.append(str(val) + "%")
+            else:
+                if val is none and op == "=":
+                    expr = col + " IS NULL"
+                elif val is none and op == "!=":
+                    expr = col + " IS NOT NULL"
+                else:
+                    expr = col + " " + cond["op"] + " ?"
+                    params.append(f.to_db(val))
+            if cond["neg"]:
+                expr = "NOT (" + expr + ")"
+            clauses.append(expr)
+        return {"sql": " WHERE " + " AND ".join(clauses), "params": params}
+
+    def build_select_sql() -> dict:
+        cols_sql = "*"
+        if self.select_cols.length() > 0:
+            q = []
+            for c in self.select_cols:
+                q.append('"' + c + '"')
+            cols_sql = ", ".join(q)
+        w = self.build_where()
+        sql = "SELECT " + cols_sql + ' FROM "' + self.spec.table + '"' + w["sql"]
+        if self.orders.length() > 0:
+            sql = sql + " ORDER BY " + ", ".join(self.orders)
+        if self.limit_val >= 0:
+            sql = sql + " LIMIT " + str(self.limit_val)
+            if self.offset_val > 0:
+                sql = sql + " OFFSET " + str(self.offset_val)
+        elif self.offset_val > 0:
+            sql = sql + " LIMIT -1 OFFSET " + str(self.offset_val)
+        return {"sql": sql + ";", "params": w["params"]}
+
+    # --- Pure-Async Terminators ---
+
+    def all():
+        return async _qs_all_sync(self)
+
+    def values():
+        return async _qs_values_sync(self)
+
+    def first():
+        return async _qs_first_sync(self)
+
+    def by_pk(pk_val):
+        return async _qs_get_sync(self, pk_val)
+
+    def count():
+        return async _qs_count_sync(self)
+
+    def exists():
+        return async _qs_exists_sync(self)
+
+    def create(data: dict):
+        return async _qs_create_sync(self, data)
+
+    def bulk_create(rows: list):
+        return async _qs_bulk_create_sync(self, rows)
+
+    def update(patch: dict):
+        return async _qs_update_sync(self, patch)
+
+    def bulk_update(pks: list, patch: dict):
+        return async _qs_bulk_update_sync(self, pks, patch)
+
+    def delete():
+        return async _qs_delete_sync(self)
+
+def _qs_all_sync(qs: QuerySet) -> list:
+    built = qs.build_select_sql()
+    rows = qs.db.driver.query_sync(built["sql"], built["params"])
+    out = []
+    for r in rows:
+        out.append(qs.spec.hydrate(r))
+    return out
+
+def _qs_values_sync(qs: QuerySet) -> list:
+    recs = _qs_all_sync(qs)
+    out = []
+    for rec in recs:
+        out.append(rec.to_dict())
+    return out
+
+def _qs_first_sync(qs: QuerySet):
+    limited = qs.limit(1)
+    recs = _qs_all_sync(limited)
+    if recs.length() == 0:
+        return none
+    return recs[0]
+
+def _qs_get_sync(qs: QuerySet, pk_val) -> Record:
+    found = _qs_first_sync(qs.filter(qs.spec.pk_name, "=", pk_val))
+    if found is none:
+        raise "DoesNotExist: " + qs.spec.table + " pk=" + str(pk_val)
+    return found
+
+def _qs_count_sync(qs: QuerySet) -> int:
+    w = qs.build_where()
+    sql = 'SELECT COUNT(*) AS cnt FROM "' + qs.spec.table + '"' + w["sql"] + ";"
+    rows = qs.db.driver.query_sync(sql, w["params"])
+    if rows.length() == 0:
+        return 0
+    return rows[0]["cnt"]
+
+def _qs_exists_sync(qs: QuerySet) -> bool:
+    return _qs_count_sync(qs) > 0
+
+def _qs_create_sync(qs: QuerySet, data: dict) -> Record:
+    spec = qs.spec
+    prep = spec.prepare_insert(data)
+    qcols = []
+    phs = []
+    for c in prep["cols"]:
+        qcols.append('"' + c + '"')
+        phs.append("?")
+    sql = 'INSERT INTO "' + spec.table + '" (' + ", ".join(qcols) + ") VALUES (" + ", ".join(phs) + ");"
+    res = qs.db.driver.execute_sync(sql, prep["vals"])
+    merged = {}
+    for name in spec.field_names:
+        if data.contains(name):
+            merged[name] = data[name]
+        else:
+            merged[name] = spec.fields[name].default
+    if not data.contains(spec.pk_name) and spec.fields[spec.pk_name].auto_increment:
+        merged[spec.pk_name] = res["last_rowid"]
+    return Record(spec, merged)
+
+def _qs_bulk_create_sync(qs: QuerySet, rows: list) -> int:
+    if rows.length() == 0:
+        return 0
+    spec = qs.spec
+    first_prep = spec.prepare_insert(rows[0])
+    cols = first_prep["cols"]
+    qcols = []
+    phs = []
+    for c in cols:
+        qcols.append('"' + c + '"')
+        phs.append("?")
+    sql = 'INSERT INTO "' + spec.table + '" (' + ", ".join(qcols) + ") VALUES (" + ", ".join(phs) + ");"
+    param_rows = []
+    for row in rows:
+        vals = []
+        for c in cols:
+            f = spec.field(c)
+            if row.contains(c):
+                vals.append(f.to_db(row[c]))
+            else:
+                vals.append(f.to_db(f.default))
+        param_rows.append(vals)
+    return qs.db.driver.execute_many_sync(sql, param_rows)
+
+def _qs_update_sync(qs: QuerySet, patch: dict) -> int:
+    sets = []
+    params = []
+    for k in patch.keys():
+        if not qs.spec.has_field(k):
+            raise "QuerySet update unknown field '" + k + "'"
+        sets.append('"' + k + '" = ?')
+        params.append(qs.spec.field(k).to_db(patch[k]))
+    if sets.length() == 0:
+        return 0
+    w = qs.build_where()
+    for p in w["params"]:
+        params.append(p)
+    sql = 'UPDATE "' + qs.spec.table + '" SET ' + ", ".join(sets) + w["sql"] + ";"
+    res = qs.db.driver.execute_sync(sql, params)
+    return res["changes"]
+
+def _qs_bulk_update_sync(qs: QuerySet, pks: list, patch: dict) -> int:
+    if pks.length() == 0:
+        return 0
+    return _qs_update_sync(qs.filter(qs.spec.pk_name, "in", pks), patch)
+
+def _qs_delete_sync(qs: QuerySet) -> int:
+    w = qs.build_where()
+    sql = 'DELETE FROM "' + qs.spec.table + '"' + w["sql"] + ";"
+    res = qs.db.driver.execute_sync(sql, w["params"])
+    return res["changes"]

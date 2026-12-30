@@ -1,0 +1,85 @@
+# kirana: language=en
+# tests/automigrate_test.krn — Django-style Auto-Migration tests (create, add column, index, rebuild, destructive guard, idempotency).
+
+from kiranadb import open_db, define_model, IntField, FloatField, TextField, JsonField
+
+def assert_eq(a, b):
+    if a != b:
+        raise "assert_eq failed: " + str(a) + " != " + str(b)
+
+def assert_true(cond):
+    if not cond:
+        raise "assert_true failed"
+
+# V1 schema
+PhotoV1 = define_model("photos", {
+    "id": TextField(primary_key=true),
+    "path": TextField(unique=true),
+    "status": IntField(default=0)
+})
+
+db = await open_db(":memory:", 1)
+
+# 1. Initial migration creates table
+r1 = await db.auto_migrate([PhotoV1])
+assert_eq(r1["applied"].length(), 1)
+await db.objects(PhotoV1).create({"id": "p1", "path": "a.jpg", "status": 1})
+
+# 2. Idempotent repeat run applies nothing
+r1_repeat = await db.auto_migrate([PhotoV1])
+assert_eq(r1_repeat["applied"].length(), 0)
+
+# 3. V2 schema: adds columns + index safely via ALTER TABLE ADD COLUMN + CREATE INDEX
+PhotoV2 = define_model("photos", {
+    "id": TextField(primary_key=true),
+    "path": TextField(unique=true),
+    "status": IntField(default=0, index=true),
+    "rating": IntField(default=0, index=true),
+    "edits": JsonField(default={})
+})
+r2 = await db.auto_migrate([PhotoV2])
+assert_true(r2["applied"].length() >= 4)
+
+# Existing row preserved with defaults!
+rec = await db.objects(PhotoV2).by_pk("p1")
+assert_eq(rec.get("path"), "a.jpg")
+assert_eq(rec.get("rating"), 0)
+assert_eq(rec.get("edits").keys().length(), 0)
+
+# 4. V3 schema: type change (rating Int -> Float) triggers safe table rebuild preserving all rows
+PhotoV3 = define_model("photos", {
+    "id": TextField(primary_key=true),
+    "path": TextField(unique=true),
+    "status": IntField(default=0, index=true),
+    "rating": FloatField(default=0.0, index=true),
+    "edits": JsonField(default={})
+})
+r3 = await db.auto_migrate([PhotoV3])
+assert_true(r3["applied"].length() >= 5)
+rec3 = await db.objects(PhotoV3).by_pk("p1")
+assert_eq(rec3.get("path"), "a.jpg")
+
+# 5. V4 schema: removing 'edits' is guarded as destructive unless allow_destructive=true
+PhotoV4 = define_model("photos", {
+    "id": TextField(primary_key=true),
+    "path": TextField(unique=true),
+    "status": IntField(default=0, index=true),
+    "rating": FloatField(default=0.0, index=true)
+})
+r4_blocked = await db.auto_migrate([PhotoV4], false)
+assert_eq(r4_blocked["applied"].length(), 0)
+assert_eq(r4_blocked["skipped"].length(), 1)
+assert_eq(r4_blocked["warnings"].length(), 1)
+
+# Opt-in destructive rebuild drops removed column cleanly while preserving remaining data
+r4_allowed = await db.auto_migrate([PhotoV4], true)
+assert_true(r4_allowed["applied"].length() >= 4)
+rec4 = await db.objects(PhotoV4).by_pk("p1")
+assert_eq(rec4.get("path"), "a.jpg")
+
+# Migration history recorded
+hist = await db.migration_history()
+assert_eq(hist.length(), 4)
+
+await db.close()
+print("automigrate_test: PASS")
