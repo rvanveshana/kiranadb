@@ -7,3 +7,7 @@ zig-out/
 *.pdb
 *.lib
 .idea/
+
+.kirana/
+dist/
+

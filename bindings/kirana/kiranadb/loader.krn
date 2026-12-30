@@ -11,14 +11,21 @@ def load_native(explicit_path: str = "") -> int:
     if env_p != none and str(env_p) != "":
         candidates.append(str(env_p))
     candidates.append("kiranadb.dll")
+    candidates.append("dist/lib/kiranadb.dll")
+    candidates.append("dist/kiranadb.dll")
+    candidates.append(".kirana/deps/kiranadb.dll")
     candidates.append("zig-out/bin/kiranadb.dll")
+    candidates.append("../kiranadb/dist/lib/kiranadb.dll")
     candidates.append("../kiranadb/zig-out/bin/kiranadb.dll")
     candidates.append("../../kiranadb/zig-out/bin/kiranadb.dll")
     candidates.append("bin/kiranadb.dll")
     candidates.append("libkiranadb.so")
+    candidates.append("dist/lib/libkiranadb.so")
     candidates.append("zig-out/lib/libkiranadb.so")
+    candidates.append("../kiranadb/dist/lib/libkiranadb.so")
     candidates.append("../kiranadb/zig-out/lib/libkiranadb.so")
     candidates.append("libkiranadb.dylib")
+    candidates.append("dist/lib/libkiranadb.dylib")
     candidates.append("zig-out/lib/libkiranadb.dylib")
 
     for path in candidates:
