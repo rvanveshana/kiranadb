@@ -133,7 +133,7 @@ kirana run tests/blob_cache_test.krn
 
 | Tier | Sponsors | How to Sponsor |
 | :--- | :--- | :--- |
-| **Founding & Platinum** | **[RV Anveshana](https://rvanveshana.com)** — *Open-Source Systems & AI Research* | [Contact RV Anveshana](https://rvanveshana.com) *(corporate sponsorship, invoices & priority support)* |
+| **Founding & Platinum** | **[RV Anveshana](https://rvanveshana.com)** — *Open-Source Systems & AI Research* | [Contact RV Anveshana](https://rvanveshana.com/contact/) *(corporate sponsorship, invoices & priority support)* |
 | **Gold & Community Backers** | *Your name or company logo here!* | [Support via Razorpay (UPI / Card)](https://razorpay.me/@ravikiranabyadarahalli) |
 
 ## Contributing
