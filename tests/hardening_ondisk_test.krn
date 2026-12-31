@@ -1,0 +1,252 @@
+# kirana: language=en
+# tests/hardening_ondisk_test.krn — On-disk WAL pool, read-your-own-writes tx isolation,
+# SQLi rejection, LIKE escaping, ORM edge cases, migrator diffs, closed-handle guards,
+# and on-disk BlobCache close+reopen LRU persistence tests.
+
+from kirana.buffers import bytes_alloc, fill, get, length as buf_len
+from kirana.files import exists as file_exists, remove as file_remove
+from kirana.time import now_ms
+from kiranadb import (
+    open_db, open_blob_cache, define_model,
+    IntField, TextField, BoolField, ForeignKey
+)
+from kiranadb.model import Record
+
+def assert_eq(a, b):
+    if a != b:
+        raise "assert_eq failed: " + str(a) + " != " + str(b)
+
+def assert_true(cond, msg: str = ""):
+    if not cond:
+        raise "assert_true failed: " + msg
+
+def assert_raises(fn, expected_sub: str):
+    raised = false
+    msg = ""
+    try:
+        fn()
+    except err:
+        raised = true
+        msg = str(err)
+    if not raised:
+        raise "Expected error containing '" + expected_sub + "', but no error was raised"
+    if expected_sub != "" and msg.find(expected_sub) < 0:
+        raise "Expected error containing '" + expected_sub + "', got: " + msg
+
+def cleanup_sqlite_files(base_path: str):
+    for suffix in ["", "-wal", "-shm"]:
+        p = base_path + suffix
+        if file_exists(p):
+            file_remove(p)
+
+ts = str(now_ms())
+db_path = ".zig-cache/kdb_test_" + ts + ".db"
+cache_path = ".zig-cache/kdb_cache_" + ts + ".db"
+
+Item = define_model("items", {
+    "id": IntField(primary_key=true),
+    "code": TextField(unique=true, index=true),
+    "label": TextField(default="untitled"),
+    "active": BoolField(default=true),
+    "note": TextField(nullable=true)
+})
+
+Tag = define_model("tags", {
+    "id": TextField(primary_key=true)
+})
+
+cleanup_sqlite_files(db_path)
+cleanup_sqlite_files(cache_path)
+
+# 1. On-disk WAL pool, concurrent readers, and db.atomic() read-your-own-writes
+db = await open_db(db_path, readers=4)
+try:
+    jm = await db.fetch_one("PRAGMA journal_mode;", none)
+    assert_eq(str(jm["journal_mode"]).lower(), "wal")
+
+    await db.auto_migrate([Item, Tag])
+
+    # Omitted INTEGER PRIMARY KEY (auto_increment=false) auto-populates pk()
+    created = await db.objects(Item).create({"code": "A1", "label": "100%_test\\path"})
+    assert_true(created.pk() >= 1, "created.pk >= 1")
+    assert_eq(created.get("label"), "100%_test\\path")
+
+    # PK-only model save() (insert + idempotent re-save)
+    t1 = Record(Tag, {"id": "featured"})
+    await t1.save(db)
+    await t1.save(db)
+    assert_eq(await db.objects(Tag).count(), 1)
+
+    # Read-your-own-writes inside db.atomic() on disk with readers=4
+    def tx_read_own_writes(tx_db):
+        tx_db.driver.execute_sync(
+            'INSERT INTO "items" ("code", "label", "active") VALUES (?, ?, ?);',
+            ["TX1", "visible-in-tx", 1]
+        )
+        seen = tx_db.driver.query_sync('SELECT "label" FROM "items" WHERE "code" = ?;', ["TX1"])
+        assert_eq(seen.length(), 1)
+        assert_eq(seen[0]["label"], "visible-in-tx")
+        return seen[0]["label"]
+
+    assert_eq(await db.atomic(tx_read_own_writes), "visible-in-tx")
+    assert_true(await db.objects(Item).filter("code", "=", "TX1").exists(), "TX1 exists")
+
+    # Rollback inside db.atomic() reverts uncommitted write cleanly
+    def tx_rollback(tx_db):
+        tx_db.driver.execute_sync(
+            'INSERT INTO "items" ("code", "label", "active") VALUES (?, ?, ?);',
+            ["TX_FAIL", "should-rollback", 1]
+        )
+        raise "intentional abort"
+
+    rolled_back = false
+    try:
+        await db.atomic(tx_rollback)
+    except err:
+        if str(err).find("intentional abort") >= 0:
+            rolled_back = true
+    assert_true(rolled_back, "rolled_back")
+    assert_true(not (await db.objects(Item).filter("code", "=", "TX_FAIL").exists()), "TX_FAIL absent")
+
+    # Writable CTE and leading SQL comments route safely to writer
+    await db.execute(
+        "-- leading comment\n/* block comment */ WITH src(c, l) AS (SELECT 'CTE1', 'from-cte') "
+        + 'INSERT INTO "items" ("code", "label", "active") SELECT c, l, 1 FROM src;',
+        none
+    )
+    cte_row = await db.fetch_one('/* read comment */ SELECT "label" FROM "items" WHERE "code" = ?;', ["CTE1"])
+    assert_eq(cte_row["label"], "from-cte")
+
+    # bulk_create union of columns + full row validation
+    added = await db.objects(Item).bulk_create([
+        {"code": "B1", "label": "100XXtestYpath"},
+        {"code": "B2", "label": "second", "note": "extra-note"}
+    ])
+    assert_eq(added, 2)
+    b2 = await db.objects(Item).filter("code", "=", "B2").first()
+    assert_eq(b2.get("note"), "extra-note")
+
+    # Missing required field in row 2 must fail validation
+    bulk_failed = false
+    try:
+        await db.objects(Item).bulk_create([
+            {"code": "OK1"},
+            {"label": "missing-code"}
+        ])
+    except err:
+        if str(err).find("missing required field 'code'") >= 0:
+            bulk_failed = true
+    assert_true(bulk_failed, "bulk_failed")
+
+    # LIKE wildcard escaping for contains / startswith (%, _, \)
+    lit_contains = await db.objects(Item).filter("label", "contains", "100%_test\\").all()
+    assert_eq(lit_contains.length(), 1)
+    assert_eq(lit_contains[0].get("code"), "A1")
+
+    lit_starts = await db.objects(Item).filter("label", "startswith", "100%_").all()
+    assert_eq(lit_starts.length(), 1)
+    assert_eq(lit_starts[0].get("code"), "A1")
+
+    # select([...]).values() returns ONLY selected keys (no fake defaults)
+    projected = await db.objects(Item).filter("code", "=", "A1").select(["code", "active"]).values()
+    assert_eq(projected.length(), 1)
+    assert_eq(projected[0].keys().length(), 2)
+    assert_eq(projected[0]["code"], "A1")
+    assert_eq(projected[0]["active"], true)
+    assert_true(not projected[0].contains("label"), "no fake label default")
+
+    # SQLi rejection: invalid operator, invalid select col, invalid on_delete
+    assert_raises(lambda: db.objects(Item).filter("code", "= 'x' OR 1=1 --", "a"), "invalid operator")
+    assert_raises(lambda: db.objects(Item).exclude("code", "GLOB", "*"), "invalid operator")
+    assert_raises(lambda: db.objects(Item).select(["code", "label; DROP TABLE items--"]), "unknown field")
+    assert_raises(lambda: ForeignKey("items", on_delete="CASCADE; DROP TABLE items"), "invalid foreign key on_delete")
+
+    # Migrator: default/nullable diff triggers rebuild + additive ops apply when drop is skipped
+    ItemV2WithAdd = define_model("items", {
+        "id": IntField(primary_key=true),
+        "code": TextField(unique=true, index=true),
+        "label": TextField(default="v2-default"),
+        "active": BoolField(default=true),
+        "priority": IntField(default=5, index=true)
+    })
+    m_res = await db.auto_migrate([ItemV2WithAdd], false)
+    assert_eq(m_res["skipped"].length(), 1)
+    assert_true(m_res["applied"].length() >= 2, "m_res applied >= 2")
+    # Verify additive column works even though destructive drop was skipped
+    chk = await db.fetch_one('SELECT "priority" FROM "items" WHERE "code" = ?;', ["A1"])
+    assert_eq(chk["priority"], 5)
+
+    # Rapid consecutive migration on same ms must not collide on _kiranadb_migrations.name
+    ItemV3 = define_model("items", {
+        "id": IntField(primary_key=true),
+        "code": TextField(unique=true, index=true),
+        "label": TextField(default="v3-default"),
+        "active": BoolField(default=true),
+        "priority": IntField(default=5, index=true),
+        "note": TextField(nullable=true)
+    })
+    m3 = await db.auto_migrate([ItemV3], false)
+    assert_true(m3["applied"].length() >= 5, "m3 applied >= 5")
+
+    await db.checkpoint()
+finally:
+    await db.close()
+
+# Closed-handle UAF guard on Database
+closed_db_err = false
+try:
+    await db.query("SELECT 1;", none)
+except err:
+    if str(err).find("handle is closed") >= 0:
+        closed_db_err = true
+assert_true(closed_db_err, "closed_db_err")
+
+cleanup_sqlite_files(db_path)
+
+# 2. On-disk BlobCache close + reopen LRU persistence & closed-handle guard
+c1 = await open_blob_cache(cache_path, max_mb=4)
+try:
+    b1 = bytes_alloc(64)
+    fill(b1, 1)
+    b2 = bytes_alloc(64)
+    fill(b2, 2)
+    b3 = bytes_alloc(64)
+    fill(b3, 3)
+
+    assert_eq(await c1.put("k1", b1), 64)
+    assert_eq(await c1.put("k2", b2), 64)
+    assert_eq(await c1.put("k3", b3), 64)
+    # Touch k1 so k2 is the oldest entry before close
+    got1 = await c1.fetch("k1")
+    assert_eq(buf_len(got1), 64)
+    assert_eq(get(got1, 0), 1)
+finally:
+    await c1.close()
+
+# Closed-handle UAF guard on BlobCache
+closed_cache_err = false
+try:
+    await c1.stats()
+except err:
+    if str(err).find("handle is closed") >= 0:
+        closed_cache_err = true
+assert_true(closed_cache_err, "closed_cache_err")
+
+# Reopen on-disk cache: tick must be seeded above prior entries so k4 is newest, k2 is still LRU
+c2 = await open_blob_cache(cache_path, max_mb=4)
+try:
+    b4 = bytes_alloc(64)
+    fill(b4, 4)
+    assert_eq(await c2.put("k4", b4), 64)
+
+    evicted = await c2.evict_lru(192)
+    assert_eq(evicted, 1)
+    assert_true(not (await c2.has("k2")), "k2 evicted")
+    assert_true(await c2.has("k1"), "k1 kept")
+    assert_true(await c2.has("k3"), "k3 kept")
+    assert_true(await c2.has("k4"), "k4 kept")
+finally:
+    await c2.close()
+
+cleanup_sqlite_files(cache_path)
+print("hardening_ondisk_test: PASS")

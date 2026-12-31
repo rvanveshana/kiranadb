@@ -2,44 +2,21 @@
 ## kiranadb.loader — Cross-OS native kiranadb library discovery (runtime-cached by kirana.ffi).
 ##
 ## Resolves and loads the native KiranaDB shared library (`.dll`, `.so`, or `.dylib`)
-## across explicit paths, the `KIRANADB_LIB` environment variable, and standard build paths.
+## via an explicit path, the `KIRANADB_LIB` environment override, or built-in
+## `kirana.ffi.open("kiranadb")` auto-discovery across Windows, Linux, and macOS.
 
 from kirana.ffi import open as ffi_open
 
 ## Locates and opens the native KiranaDB shared library via `kirana.ffi.open`.
-## @param explicit_path: Optional explicit library path checked first before `KIRANADB_LIB` and default search paths.
-## @returns Non-negative integer FFI library handle (raises if no candidate library can be loaded).
+## @param explicit_path: Optional explicit library path checked before `KIRANADB_LIB` and `kirana.ffi.open("kiranadb")`.
+## @returns Non-negative integer FFI library handle (raises if the native library cannot be loaded).
 def load_native(explicit_path: str = "") -> int:
-    candidates = []
     if explicit_path != "":
-        candidates.append(explicit_path)
+        return ffi_open(explicit_path)
     env_p = __kirana_env("KIRANADB_LIB")
     if env_p != none and str(env_p) != "":
-        candidates.append(str(env_p))
-    candidates.append("kiranadb.dll")
-    candidates.append("dist/lib/kiranadb.dll")
-    candidates.append("dist/kiranadb.dll")
-    candidates.append(".kirana/deps/kiranadb.dll")
-    candidates.append("zig-out/bin/kiranadb.dll")
-    candidates.append("../kiranadb/dist/lib/kiranadb.dll")
-    candidates.append("../kiranadb/zig-out/bin/kiranadb.dll")
-    candidates.append("../../kiranadb/zig-out/bin/kiranadb.dll")
-    candidates.append("bin/kiranadb.dll")
-    candidates.append("libkiranadb.so")
-    candidates.append("dist/lib/libkiranadb.so")
-    candidates.append("zig-out/lib/libkiranadb.so")
-    candidates.append("../kiranadb/dist/lib/libkiranadb.so")
-    candidates.append("../kiranadb/zig-out/lib/libkiranadb.so")
-    candidates.append("libkiranadb.dylib")
-    candidates.append("dist/lib/libkiranadb.dylib")
-    candidates.append("zig-out/lib/libkiranadb.dylib")
-
-    last_err = ""
-    for path in candidates:
-        try:
-            lib = ffi_open(path)
-            if lib >= 0:
-                return lib
-        except err:
-            last_err = str(err)
-    raise "KiranaDB: could not load kiranadb library (" + last_err + ")"
+        return ffi_open(str(env_p))
+    try:
+        return ffi_open("kiranadb")
+    except err:
+        raise "KiranaDB: could not load native 'kiranadb' library (" + str(err) + ")"

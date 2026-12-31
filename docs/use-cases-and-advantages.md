@@ -1,36 +1,42 @@
 # KiranaDB Use Cases & Advantages
 
-**KiranaDB** combines SQLite 3.55.0's battle-tested reliability with a **KiranaLang-native pure-async ORM**, declarative auto-migrations, and a zero-copy `BlobCache`—all inside a single portable ~1.7 MB native library.
+**KiranaDB** delivers the operational reliability of **SQLite 3.55.0** with the ergonomics of a **Django-style pure-async ORM**, declarative auto-migrations, and a restart-safe zero-copy `BlobCache` — packaged in a single ~1.7 MB portable native library with zero external dependencies.
 
 ---
 
-## Key Advantages
+## Core Engineering Advantages
 
-1. **Zero-Config Production Reliability**: Ships official SQLite 3.55.0 (with FTS5, JSON1, and R-Tree enabled) compiled into a single native library—no database daemon to install, no Docker container, and no OS SQLite version skew.
-2. **UI-Thread Safe by Design**: Pure-async 1-writer / N-reader WAL pooling ensures heavy background indexing, AI scoring, or bulk imports (`bulk_create`) never freeze native desktop UI frames.
-3. **Django Ergonomics Without Web Framework Overhead**: Declarative models (`define_model`), eight typed fields including nested `JsonField` and enforced `ForeignKey`, immutable lazy `QuerySet`s, `db.atomic()` transactions, and built-in `auto_migrate()`—without importing megabytes of HTTP middleware.
-4. **100% KiranaLang VM & Native AOT Parity**: Schema-as-data (`ModelSpec`) compiles cleanly into standalone `.exe` / ELF / Mach-O executables via `kirana build` with zero runtime reflection or external migration script folders to package.
-5. **Safe Schema Evolution Out of the Box**: `auto_migrate()` diffs live SQLite tables declaratively, handles SQLite shadow-table rebuilds atomically, logs full DDL history in `_kiranadb_migrations`, and blocks accidental column drops unless `allow_destructive=true` is passed.
-6. **Antivirus-Friendly Binary Media Caching**: Replacing tens of thousands of loose temp files with `BlobCache` eliminates Windows Defender per-file scan stalls and speeds up thumbnail grid scrolling by 5–10× on NTFS.
+1. **Predictable Embedded SQLite Without Version Skew**: Vendors official SQLite 3.55.0 compiled with `WAL`, `FTS5`, `JSON1`, `R-Tree`, `SQLITE_THREADSAFE=1`, and strict `SQLITE_DQS=0`. Your app gets identical SQL behavior across Windows, Linux, and macOS without relying on whatever outdated `libsqlite3` happens to be installed on the user's machine.
+2. **Smooth UI Responsiveness Under Heavy Background Writes**: An OS-backed 1-writer / N-reader WAL pool lets background indexing, EXIF ingestion, or AI scoring run batched writes while desktop UI frames keep reading concurrently at 60 FPS.
+3. **True Read-Your-Own-Writes Transactions on an M:N Async Runtime**: Tokenized native `TxHandle` transactions keep reads and writes inside `db.atomic(fn)` strongly consistent even across cooperative task thread migrations, while isolating concurrent writers and keeping outer readers unblocked.
+4. **Defense-in-Depth Query Safety**: Strict `QuerySet` operator allowlists, validated `select()` projections, allowlisted `ForeignKey(on_delete=...)` actions, `quote_ident` escaping, wildcard-safe `LIKE ? ESCAPE '\'` predicates, and synchronous closed-handle UAF guards eliminate entire classes of SQL injection and native memory bugs.
+5. **Single-Binary Native AOT Readiness**: Declarative `ModelSpec` data structures compile cleanly with `kirana build` into standalone executables with zero runtime reflection and zero external migration script directories to bundle.
+6. **Antivirus-Friendly Binary Caching**: Consolidating tens of thousands of temporary thumbnails into a single 8 KB-page WAL `BlobCache` eliminates per-file Windows Defender scans, NTFS MFT churn, and manual cache manifest bugs.
 
 ---
 
-## Ideal Use Cases
+## Where KiranaDB Shines
 
 ### 1. Creative Desktop Studios (Photo, Video & Audio DAMs)
-- Store 100,000+ asset metadata rows with `composite_indexes`, EXIF/AI quality scores (`FloatField`), non-destructive edit recipes (`JsonField`), relational albums (`ForeignKey`), and binary thumbnails (`BlobCache`) in portable local files.
-- Fan out parallel `QuerySet` reads across WAL readers while background RAW/AI workers ingest new frames concurrently.
+- Manage 100,000+ media catalogs with `composite_indexes`, quality metrics (`FloatField`), non-destructive edit recipes (`JsonField`), relational albums (`ForeignKey`), and binary thumbnail caches (`BlobCache`) inside portable project files.
+- Fan out parallel `QuerySet` reads across WAL readers while background RAW decoders and AI taggers write batches concurrently.
 
-### 2. Local-First AI, RAG & Knowledge Applications
-- Persist document chunks, chat histories, user annotations, and compact `f32` embedding vectors (`BlobField`) offline with instant cold start.
-- Combine KiranaDB's built-in SQLite **FTS5** full-text search and **JSON1** (`json_extract`) with KiranaVec similarity search for hybrid keyword + vector retrieval.
+### 2. Local-First AI, RAG & Knowledge Workbenches
+- Store document chunks, conversation threads, user highlights, and packed `f32` embeddings (`BlobField`) completely offline with sub-millisecond cold starts.
+- Combine built-in **FTS5** (`bm25` full-text ranking) and **JSON1** (`json_extract`) with KiranaVec vector similarity search for hybrid keyword + semantic retrieval.
 
-### 3. Developer Tools, CLI Utilities & Telemetry Dashboards
-- Ingest high-frequency metrics or build logs via chunked `execute_many` / `bulk_create` on the writer connection while interactive charting queries run concurrently on reader connections.
-- Ship a single self-contained native binary whose schema upgrades automatically via `auto_migrate()`.
+### 3. Developer Tools, CLIs & Telemetry Collectors
+- Ingest high-frequency build logs, benchmark runs, or local metrics via chunked `bulk_create` / `execute_many` while interactive search queries execute concurrently on WAL readers.
+- Upgrade user databases safely across skipped releases using declarative `auto_migrate()` with built-in destructive-drop guards and `_kiranadb_migrations` audit history.
 
-### 4. Polyglot Embedded Services
-- Share one tuned WAL engine and `BlobCache` binary (`kiranadb.dll` / `libkiranadb.so` / `libkiranadb.dylib` + `include/kiranadb.h`) seamlessly across KiranaLang, Python, C/C++, Rust, and Zig components.
+### 4. Polyglot Embedded Components
+- Link the same compiled library (`kiranadb.dll` / `libkiranadb.so` / `libkiranadb.dylib`) and C header (`include/kiranadb.h`) from KiranaLang, Python (`ctypes`), C/C++, Rust, or Zig when multiple runtimes share one local SQLite WAL engine and `BlobCache`.
+
+---
+
+## When Not to Use KiranaDB
+
+KiranaDB is built for **embedded, single-node, local-first storage**. If you need multi-node horizontal write scaling, high-concurrency multi-host network replication, or shared access over an SMB/NFS network mount (where SQLite WAL shared-memory locks are unsafe), choose a client-server database such as PostgreSQL.
 
 ---
 

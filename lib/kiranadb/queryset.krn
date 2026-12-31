@@ -2,10 +2,11 @@
 ## kiranadb.queryset — Pure-async lazy chainable Django-style QuerySet.
 ##
 ## Provides immutable query builder methods (`filter`, `where_eq`, `exclude`, `order_by`,
-## `limit`, `offset`, `select`) and non-blocking async execution terminators (`all`,
-## `values`, `first`, `by_pk`, `count`, `exists`, `create`, `bulk_create`, `update`,
-## `bulk_update`, `delete`).
+## `limit`, `offset`, `select`) with strict SQLi allowlist validation and non-blocking
+## async execution terminators (`all`, `values`, `first`, `by_pk`, `count`, `exists`,
+## `create`, `bulk_create`, `update`, `bulk_update`, `delete`).
 
+from kiranadb.fields import quote_ident
 from kiranadb.model import ModelSpec, Record
 
 def _copy_list(src: list) -> list:
@@ -13,6 +14,29 @@ def _copy_list(src: list) -> list:
     for x in src:
         out.append(x)
     return out
+
+def _escape_like(text: str) -> str:
+    s = text.replace("\\", "\\\\")
+    s = s.replace("%", "\\%")
+    s = s.replace("_", "\\_")
+    return s
+
+def _validate_op(op: str) -> str:
+    norm = str(op).strip().lower()
+    if (norm == "=" or norm == "!=" or norm == "<" or norm == "<="
+            or norm == ">" or norm == ">=" or norm == "like"
+            or norm == "isnull" or norm == "in"
+            or norm == "contains" or norm == "startswith"):
+        return norm
+    raise "QuerySet invalid operator '" + str(op) + "'"
+
+def _canonical_sql_op(norm: str) -> str:
+    if norm == "like":
+        return "LIKE"
+    if (norm == "=" or norm == "!=" or norm == "<" or norm == "<="
+            or norm == ">" or norm == ">="):
+        return norm
+    raise "QuerySet invalid binary operator '" + norm + "'"
 
 ## Immutable, lazy, chainable ORM query builder and async executor for a `ModelSpec`.
 class QuerySet:
@@ -39,14 +63,15 @@ class QuerySet:
 
     ## Returns a cloned `QuerySet` with an added positive `WHERE` predicate.
     ## @param field: Model field name to filter on (raises if unknown).
-    ## @param op: Comparison operator (`"="`, `"!="`, `"<"`, `"<="`, `">"`, `">="`, `"isnull"`, `"in"`, `"contains"`, `"startswith"`).
+    ## @param op: Allowlisted operator (`"="`, `"!="`, `"<"`, `"<="`, `">"`, `">="`, `"like"`, `"isnull"`, `"in"`, `"contains"`, `"startswith"`).
     ## @param value: Operand value encoded via the field's `to_db` converter.
     ## @returns New `QuerySet` including the filter condition.
     def filter(field: str, op: str, value) -> QuerySet:
         if not self.spec.has_field(field):
             raise "QuerySet unknown field '" + field + "' on '" + self.spec.table + "'"
+        norm_op = _validate_op(op)
         w = _copy_list(self.wheres)
-        w.append({"field": field, "op": op, "val": value, "neg": false})
+        w.append({"field": field, "op": norm_op, "val": value, "neg": false})
         return self._clone(w, _copy_list(self.orders), self.limit_val, self.offset_val, _copy_list(self.select_cols))
 
     ## Returns a cloned `QuerySet` chaining equality (`"="`) filters for all entries in `pairs`.
@@ -60,14 +85,15 @@ class QuerySet:
 
     ## Returns a cloned `QuerySet` with an added negated (`NOT (...)`) `WHERE` predicate.
     ## @param field: Model field name to filter on (raises if unknown).
-    ## @param op: Comparison operator (`"="`, `"!="`, `"<"`, `"<="`, `">"`, `">="`, `"isnull"`, `"in"`, `"contains"`, `"startswith"`).
+    ## @param op: Allowlisted operator (`"="`, `"!="`, `"<"`, `"<="`, `">"`, `">="`, `"like"`, `"isnull"`, `"in"`, `"contains"`, `"startswith"`).
     ## @param value: Operand value encoded via the field's `to_db` converter.
     ## @returns New `QuerySet` including the negated condition.
     def exclude(field: str, op: str, value) -> QuerySet:
         if not self.spec.has_field(field):
             raise "QuerySet unknown field '" + field + "' on '" + self.spec.table + "'"
+        norm_op = _validate_op(op)
         w = _copy_list(self.wheres)
-        w.append({"field": field, "op": op, "val": value, "neg": true})
+        w.append({"field": field, "op": norm_op, "val": value, "neg": true})
         return self._clone(w, _copy_list(self.orders), self.limit_val, self.offset_val, _copy_list(self.select_cols))
 
     ## Returns a cloned `QuerySet` with an appended `ORDER BY` clause.
@@ -82,7 +108,7 @@ class QuerySet:
         if not self.spec.has_field(fname):
             raise "QuerySet order_by unknown field '" + fname + "'"
         o = _copy_list(self.orders)
-        o.append('"' + fname + '" ' + ("DESC" if desc else "ASC"))
+        o.append(quote_ident(fname) + " " + ("DESC" if desc else "ASC"))
         return self._clone(_copy_list(self.wheres), o, self.limit_val, self.offset_val, _copy_list(self.select_cols))
 
     ## Returns a cloned `QuerySet` capped to at most `n` returned rows.
@@ -97,11 +123,16 @@ class QuerySet:
     def offset(n: int) -> QuerySet:
         return self._clone(_copy_list(self.wheres), _copy_list(self.orders), self.limit_val, n, _copy_list(self.select_cols))
 
-    ## Returns a cloned `QuerySet` projecting only the specified column names.
-    ## @param cols: List of column names to include in the `SELECT` list.
+    ## Returns a cloned `QuerySet` projecting only the specified validated model column names.
+    ## @param cols: List of model field names to include in the `SELECT` list (raises on unknown fields).
     ## @returns New `QuerySet` with the column projection applied.
     def select(cols: list) -> QuerySet:
-        return self._clone(_copy_list(self.wheres), _copy_list(self.orders), self.limit_val, self.offset_val, _copy_list(cols))
+        validated = []
+        for c in cols:
+            if not self.spec.has_field(c):
+                raise "QuerySet select unknown field '" + str(c) + "' on '" + self.spec.table + "'"
+            validated.append(c)
+        return self._clone(_copy_list(self.wheres), _copy_list(self.orders), self.limit_val, self.offset_val, validated)
 
     ## Compiles all accumulated filter predicates into a parameterized SQL `WHERE` clause.
     ## @returns Dictionary containing `"sql"` (`" WHERE ..."` or `""`) and `"params"` (bound parameter list).
@@ -111,9 +142,9 @@ class QuerySet:
         clauses = []
         params = []
         for cond in self.wheres:
-            col = '"' + cond["field"] + '"'
+            col = quote_ident(cond["field"])
             f = self.spec.field(cond["field"])
-            op = cond["op"].lower()
+            op = _validate_op(cond["op"])
             val = cond["val"]
             expr = ""
             if op == "isnull":
@@ -128,18 +159,18 @@ class QuerySet:
                 else:
                     expr = col + " IN (" + ", ".join(phs) + ")"
             elif op == "contains":
-                expr = col + " LIKE ?"
-                params.append("%" + str(val) + "%")
+                expr = col + " LIKE ? ESCAPE '\\'"
+                params.append("%" + _escape_like(str(val)) + "%")
             elif op == "startswith":
-                expr = col + " LIKE ?"
-                params.append(str(val) + "%")
+                expr = col + " LIKE ? ESCAPE '\\'"
+                params.append(_escape_like(str(val)) + "%")
             else:
                 if val is none and op == "=":
                     expr = col + " IS NULL"
                 elif val is none and op == "!=":
                     expr = col + " IS NOT NULL"
                 else:
-                    expr = col + " " + cond["op"] + " ?"
+                    expr = col + " " + _canonical_sql_op(op) + " ?"
                     params.append(f.to_db(val))
             if cond["neg"]:
                 expr = "NOT (" + expr + ")"
@@ -153,10 +184,10 @@ class QuerySet:
         if self.select_cols.length() > 0:
             q = []
             for c in self.select_cols:
-                q.append('"' + c + '"')
+                q.append(quote_ident(c))
             cols_sql = ", ".join(q)
         w = self.build_where()
-        sql = "SELECT " + cols_sql + ' FROM "' + self.spec.table + '"' + w["sql"]
+        sql = "SELECT " + cols_sql + " FROM " + quote_ident(self.spec.table) + w["sql"]
         if self.orders.length() > 0:
             sql = sql + " ORDER BY " + ", ".join(self.orders)
         if self.limit_val >= 0:
@@ -175,6 +206,7 @@ class QuerySet:
         return async _qs_all_sync(self)
 
     ## Asynchronously executes the query and returns all matching rows as plain dictionaries.
+    ## When `.select(cols)` is used, only the selected columns are returned without fake defaults.
     ## @returns Async task resolving to a `list` of field dictionaries.
     def values():
         return async _qs_values_sync(self)
@@ -195,18 +227,18 @@ class QuerySet:
     def count():
         return async _qs_count_sync(self)
 
-    ## Asynchronously checks whether at least one row matches the current `WHERE` filters.
+    ## Asynchronously checks whether at least one row matches via a fast `SELECT 1 ... LIMIT 1`.
     ## @returns Async task resolving to `true` if any row matches, otherwise `false`.
     def exists():
         return async _qs_exists_sync(self)
 
     ## Asynchronously inserts a new record into the table using `data` and model defaults.
     ## @param data: Dictionary of field names to values for the new row.
-    ## @returns Async task resolving to the newly created `Record` (with auto-increment PK populated).
+    ## @returns Async task resolving to the newly created `Record` (with generated integer PK populated).
     def create(data: dict):
         return async _qs_create_sync(self, data)
 
-    ## Asynchronously inserts multiple rows in a single batched transaction.
+    ## Asynchronously validates and inserts multiple rows in a single batched transaction.
     ## @param rows: List of field-value dictionaries to insert.
     ## @returns Async task resolving to the integer number of inserted rows (`0` if `rows` is empty).
     def bulk_create(rows: list):
@@ -239,10 +271,12 @@ def _qs_all_sync(qs: QuerySet) -> list:
     return out
 
 def _qs_values_sync(qs: QuerySet) -> list:
-    recs = _qs_all_sync(qs)
+    built = qs.build_select_sql()
+    rows = qs.db.driver.query_sync(built["sql"], built["params"])
+    only_present = qs.select_cols.length() > 0
     out = []
-    for rec in recs:
-        out.append(rec.to_dict())
+    for r in rows:
+        out.append(qs.spec.decode_row(r, only_present))
     return out
 
 def _qs_first_sync(qs: QuerySet):
@@ -260,32 +294,40 @@ def _qs_get_sync(qs: QuerySet, pk_val) -> Record:
 
 def _qs_count_sync(qs: QuerySet) -> int:
     w = qs.build_where()
-    sql = 'SELECT COUNT(*) AS cnt FROM "' + qs.spec.table + '"' + w["sql"] + ";"
+    sql = "SELECT COUNT(*) AS cnt FROM " + quote_ident(qs.spec.table) + w["sql"] + ";"
     rows = qs.db.driver.query_sync(sql, w["params"])
     if rows.length() == 0:
         return 0
     return rows[0]["cnt"]
 
 def _qs_exists_sync(qs: QuerySet) -> bool:
-    return _qs_count_sync(qs) > 0
+    w = qs.build_where()
+    sql = "SELECT 1 AS ok FROM " + quote_ident(qs.spec.table) + w["sql"] + " LIMIT 1;"
+    rows = qs.db.driver.query_sync(sql, w["params"])
+    return rows.length() > 0
 
 def _qs_create_sync(qs: QuerySet, data: dict) -> Record:
     spec = qs.spec
     prep = spec.prepare_insert(data)
-    qcols = []
-    phs = []
-    for c in prep["cols"]:
-        qcols.append('"' + c + '"')
-        phs.append("?")
-    sql = 'INSERT INTO "' + spec.table + '" (' + ", ".join(qcols) + ") VALUES (" + ", ".join(phs) + ");"
-    res = qs.db.driver.execute_sync(sql, prep["vals"])
+    qtbl = quote_ident(spec.table)
+    if prep["cols"].length() == 0:
+        sql = "INSERT INTO " + qtbl + " DEFAULT VALUES;"
+        res = qs.db.driver.execute_sync(sql, none)
+    else:
+        qcols = []
+        phs = []
+        for c in prep["cols"]:
+            qcols.append(quote_ident(c))
+            phs.append("?")
+        sql = "INSERT INTO " + qtbl + " (" + ", ".join(qcols) + ") VALUES (" + ", ".join(phs) + ");"
+        res = qs.db.driver.execute_sync(sql, prep["vals"])
     merged = {}
     for name in spec.field_names:
         if data.contains(name):
             merged[name] = data[name]
         else:
             merged[name] = spec.fields[name].default
-    if not data.contains(spec.pk_name) and spec.fields[spec.pk_name].auto_increment:
+    if not data.contains(spec.pk_name) and spec.fields[spec.pk_name].sql_type() == "INTEGER":
         merged[spec.pk_name] = res["last_rowid"]
     return Record(spec, merged)
 
@@ -293,14 +335,28 @@ def _qs_bulk_create_sync(qs: QuerySet, rows: list) -> int:
     if rows.length() == 0:
         return 0
     spec = qs.spec
-    first_prep = spec.prepare_insert(rows[0])
-    cols = first_prep["cols"]
+    col_set = {}
+    for row in rows:
+        prep = spec.prepare_insert(row)
+        for c in prep["cols"]:
+            col_set[c] = true
+    cols = []
+    for name in spec.field_names:
+        if col_set.contains(name):
+            cols.append(name)
+    qtbl = quote_ident(spec.table)
+    if cols.length() == 0:
+        sql = "INSERT INTO " + qtbl + " DEFAULT VALUES;"
+        empty_rows = []
+        for _ in rows:
+            empty_rows.append([])
+        return qs.db.driver.execute_many_sync(sql, empty_rows)
     qcols = []
     phs = []
     for c in cols:
-        qcols.append('"' + c + '"')
+        qcols.append(quote_ident(c))
         phs.append("?")
-    sql = 'INSERT INTO "' + spec.table + '" (' + ", ".join(qcols) + ") VALUES (" + ", ".join(phs) + ");"
+    sql = "INSERT INTO " + qtbl + " (" + ", ".join(qcols) + ") VALUES (" + ", ".join(phs) + ");"
     param_rows = []
     for row in rows:
         vals = []
@@ -308,8 +364,10 @@ def _qs_bulk_create_sync(qs: QuerySet, rows: list) -> int:
             f = spec.field(c)
             if row.contains(c):
                 vals.append(f.to_db(row[c]))
-            else:
+            elif f.has_default:
                 vals.append(f.to_db(f.default))
+            else:
+                vals.append(none)
         param_rows.append(vals)
     return qs.db.driver.execute_many_sync(sql, param_rows)
 
@@ -319,14 +377,14 @@ def _qs_update_sync(qs: QuerySet, patch: dict) -> int:
     for k in patch.keys():
         if not qs.spec.has_field(k):
             raise "QuerySet update unknown field '" + k + "'"
-        sets.append('"' + k + '" = ?')
+        sets.append(quote_ident(k) + " = ?")
         params.append(qs.spec.field(k).to_db(patch[k]))
     if sets.length() == 0:
         return 0
     w = qs.build_where()
     for p in w["params"]:
         params.append(p)
-    sql = 'UPDATE "' + qs.spec.table + '" SET ' + ", ".join(sets) + w["sql"] + ";"
+    sql = "UPDATE " + quote_ident(qs.spec.table) + " SET " + ", ".join(sets) + w["sql"] + ";"
     res = qs.db.driver.execute_sync(sql, params)
     return res["changes"]
 
@@ -337,6 +395,6 @@ def _qs_bulk_update_sync(qs: QuerySet, pks: list, patch: dict) -> int:
 
 def _qs_delete_sync(qs: QuerySet) -> int:
     w = qs.build_where()
-    sql = 'DELETE FROM "' + qs.spec.table + '"' + w["sql"] + ";"
+    sql = "DELETE FROM " + quote_ident(qs.spec.table) + w["sql"] + ";"
     res = qs.db.driver.execute_sync(sql, w["params"])
     return res["changes"]

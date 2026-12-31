@@ -5,6 +5,7 @@ pub const sqlite3_stmt = opaque {};
 pub const sqlite3_destructor_type = ?*const fn (?*anyopaque) callconv(.c) void;
 
 pub const SQLITE_OK: c_int = 0;
+pub const SQLITE_READONLY: c_int = 8;
 pub const SQLITE_ROW: c_int = 100;
 pub const SQLITE_DONE: c_int = 101;
 
@@ -28,11 +29,13 @@ pub extern "c" fn sqlite3_busy_timeout(db: *sqlite3, ms: c_int) c_int;
 pub extern "c" fn sqlite3_errmsg(db: *sqlite3) ?[*:0]const u8;
 pub extern "c" fn sqlite3_free(ptr: ?*anyopaque) void;
 pub extern "c" fn sqlite3_exec(db: *sqlite3, sql: [*:0]const u8, cb: ?*const anyopaque, arg: ?*anyopaque, errmsg: ?*?[*:0]u8) c_int;
+pub extern "c" fn sqlite3_get_autocommit(db: *sqlite3) c_int;
 pub extern "c" fn sqlite3_changes64(db: *sqlite3) i64;
 pub extern "c" fn sqlite3_last_insert_rowid(db: *sqlite3) i64;
 pub extern "c" fn sqlite3_wal_checkpoint_v2(db: *sqlite3, zDb: ?[*:0]const u8, eMode: c_int, pnLog: ?*c_int, pnCkpt: ?*c_int) c_int;
 
 pub extern "c" fn sqlite3_prepare_v2(db: *sqlite3, zSql: [*:0]const u8, nByte: c_int, ppStmt: *?*sqlite3_stmt, pzTail: ?*?[*:0]const u8) c_int;
+pub extern "c" fn sqlite3_stmt_readonly(pStmt: *sqlite3_stmt) c_int;
 pub extern "c" fn sqlite3_finalize(pStmt: *sqlite3_stmt) c_int;
 pub extern "c" fn sqlite3_reset(pStmt: *sqlite3_stmt) c_int;
 pub extern "c" fn sqlite3_clear_bindings(pStmt: *sqlite3_stmt) c_int;
