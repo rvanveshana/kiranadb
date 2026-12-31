@@ -1,5 +1,8 @@
 # kirana: language=en
-# kiranadb/driver.krn — Low-level thread-safe SQLite3 WAL pool driver with pure-async methods.
+## kiranadb.driver — Low-level thread-safe SQLite3 WAL pool driver with pure-async methods.
+##
+## Wraps native KiranaDB SQLite3 FFI calls for prepared statement execution, parameter
+## binding, column decoding, batched transactions, WAL checkpoints, and pool lifecycle.
 
 from kirana.ffi import (
     close as ffi_close, ptr_is_null, ptr_release,
@@ -42,25 +45,41 @@ def _read_col(lib: int, stmt: int, col: int):
         return buf
     return none
 
+## Low-level SQLite3 WAL connection pool driver providing synchronous and async query APIs.
 class SqliteDriver:
+    ## Initializes a `SqliteDriver` around an opened native SQLite pool handle.
+    ## @param lib: Native FFI library handle returned by `load_native`.
+    ## @param handle: Native pointer to the opened SQLite WAL pool handle.
+    ## @param path: Filesystem path (or `":memory:"`) of the opened database.
     def __init__(lib: int, handle: int, path: str):
         self.lib = lib
         self.handle = handle
         self.path = path
         self.closed = false
 
+    ## Returns the native KiranaDB / SQLite version string.
+    ## @returns Version string returned by `kdb_version`.
     def version() -> str:
         return call_cstr_0(self.lib, "kdb_version")
 
+    ## Returns the most recent SQLite error message recorded for this driver handle.
+    ## @returns Error message string from `kdb_last_error`.
     def last_error() -> str:
         return call_ptr_cstr_ret(self.lib, "kdb_last_error", self.handle)
 
+    ## Synchronously executes one or more non-parameterized SQL statements.
+    ## @param sql: Raw SQL statement string (DDL, transaction control, or PRAGMA).
+    ## @returns Non-negative integer status code from `kdb_exec` (raises on SQL error).
     def exec_sync(sql: str) -> int:
         rc = call_ptr_cstr_i64(self.lib, "kdb_exec", self.handle, sql)
         if rc < 0:
             raise "KiranaDB SQL error: " + self.last_error() + " | SQL: " + sql
         return rc
 
+    ## Synchronously executes a parameterized `SELECT` query and materializes all result rows.
+    ## @param sql: Parameterized SQL query using `?` placeholders.
+    ## @param params: List of positional parameter values to bind, or `none`.
+    ## @returns List of row dictionaries mapping column names to decoded Kirana values.
     def query_sync(sql: str, params) -> list:
         stmt = call_ptr_cstr_ptr(self.lib, "kdb_prepare", self.handle, sql)
         if ptr_is_null(stmt):
@@ -98,6 +117,10 @@ class SqliteDriver:
             ptr_release(stmt)
         return rows
 
+    ## Synchronously executes a single parameterized write statement (`INSERT`, `UPDATE`, or `DELETE`).
+    ## @param sql: Parameterized SQL write statement using `?` placeholders.
+    ## @param params: List of positional parameter values to bind, or `none`.
+    ## @returns Dictionary containing `"changes"` (affected row count) and `"last_rowid"` (last insert rowid).
     def execute_sync(sql: str, params) -> dict:
         stmt = call_ptr_cstr_ptr(self.lib, "kdb_prepare", self.handle, sql)
         if ptr_is_null(stmt):
@@ -122,6 +145,10 @@ class SqliteDriver:
             "last_rowid": call_ptr_i64(self.lib, "kdb_last_insert_rowid", self.handle)
         }
 
+    ## Synchronously executes a parameterized SQL statement across all `param_rows` in a transaction.
+    ## @param sql: Parameterized SQL statement prepared once and reused for each row.
+    ## @param param_rows: List of positional parameter lists to execute in sequence.
+    ## @returns Total number of parameter rows executed (rolls back and re-raises on error).
     def execute_many_sync(sql: str, param_rows: list) -> int:
         self.exec_sync("BEGIN IMMEDIATE;")
         total = 0
@@ -153,6 +180,8 @@ class SqliteDriver:
             raise e
         return total
 
+    ## Synchronously closes the native SQLite pool handle and releases its pointer if open.
+    ## @returns `none`.
     def close_sync():
         if not self.closed:
             call_void_ptr(self.lib, "kdb_close", self.handle)
@@ -162,24 +191,47 @@ class SqliteDriver:
 
     # --- Pure-Async Public API (non-blocking worker execution) ---
 
+    ## Asynchronously executes one or more non-parameterized SQL statements on a worker thread.
+    ## @param sql: Raw SQL statement string.
+    ## @returns Async task resolving to the integer status code from `exec_sync`.
     def exec(sql: str):
         return async _drv_exec_sync(self, sql)
 
+    ## Asynchronously executes a parameterized `SELECT` query and returns all rows.
+    ## @param sql: Parameterized SQL query using `?` placeholders.
+    ## @param params: Optional list of bound parameter values (default `none`).
+    ## @returns Async task resolving to a `list` of row dictionaries.
     def query(sql: str, params = none):
         return async _drv_query_sync(self, sql, params)
 
+    ## Asynchronously executes a parameterized `SELECT` query and returns only the first row.
+    ## @param sql: Parameterized SQL query using `?` placeholders.
+    ## @param params: Optional list of bound parameter values (default `none`).
+    ## @returns Async task resolving to the first row dictionary, or `none` if no rows match.
     def fetch_one(sql: str, params = none):
         return async _fetch_one_sync(self, sql, params)
 
+    ## Asynchronously executes a single parameterized write statement (`INSERT`, `UPDATE`, or `DELETE`).
+    ## @param sql: Parameterized SQL write statement using `?` placeholders.
+    ## @param params: Optional list of bound parameter values (default `none`).
+    ## @returns Async task resolving to a dictionary with `"changes"` and `"last_rowid"` keys.
     def execute(sql: str, params = none):
         return async _drv_execute_sync(self, sql, params)
 
+    ## Asynchronously executes a parameterized SQL statement across `param_rows` in a transaction.
+    ## @param sql: Parameterized SQL statement.
+    ## @param param_rows: List of positional parameter lists.
+    ## @returns Async task resolving to the total number of parameter rows executed.
     def execute_many(sql: str, param_rows: list):
         return async _drv_execute_many_sync(self, sql, param_rows)
 
+    ## Asynchronously triggers a SQLite WAL checkpoint on the database handle.
+    ## @returns Async task resolving to the integer status code from `kdb_checkpoint`.
     def checkpoint():
         return async _drv_checkpoint_sync(self)
 
+    ## Asynchronously closes the SQLite connection pool and releases native resources.
+    ## @returns Async task resolving to `none`.
     def close():
         return async _drv_close_sync(self)
 
@@ -207,6 +259,11 @@ def _fetch_one_sync(drv: SqliteDriver, sql: str, params):
         return none
     return rows[0]
 
+## Synchronously loads the native KiranaDB library and opens a WAL-mode `SqliteDriver`.
+## @param path: Filesystem path to the SQLite database file (or `":memory:"`).
+## @param readers: Number of concurrent WAL reader connections to allocate.
+## @param lib_path: Explicit path to the native KiranaDB shared library, or `""` for auto-discovery.
+## @returns Connected `SqliteDriver` instance (raises if opening fails).
 def open_driver_sync(path: str, readers: int, lib_path: str) -> SqliteDriver:
     lib = load_native(lib_path)
     handle = call_ptr_cstr_i64_i64(lib, "kdb_open", path, readers, 0)
@@ -215,5 +272,10 @@ def open_driver_sync(path: str, readers: int, lib_path: str) -> SqliteDriver:
         raise "KiranaDB failed to open database: " + path
     return SqliteDriver(lib, handle, path)
 
+## Asynchronously opens a WAL-mode `SqliteDriver` connection pool.
+## @param path: Filesystem path to the SQLite database file (or `":memory:"`).
+## @param readers: Number of concurrent WAL reader connections (default `4`).
+## @param lib_path: Optional explicit path to the native KiranaDB shared library.
+## @returns Async task resolving to a connected `SqliteDriver` instance.
 def open_driver(path: str, readers: int = 4, lib_path: str = ""):
     return async open_driver_sync(path, readers, lib_path)

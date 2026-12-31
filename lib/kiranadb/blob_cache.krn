@@ -1,5 +1,8 @@
 # kirana: language=en
-# kiranadb/blob_cache.krn — Pure-async zero-copy SQLite WAL LRU BlobCache.
+## kiranadb.blob_cache — Pure-async zero-copy SQLite WAL LRU BlobCache.
+##
+## Provides persistent binary blob caching backed by SQLite WAL mode with
+## size-bounded LRU eviction and both synchronous and non-blocking async APIs.
 
 from kirana.ffi import (
     close as ffi_close, ptr_is_null, ptr_release,
@@ -9,7 +12,13 @@ from kirana.ffi import (
 from kirana.buffers import bytes_alloc
 from kiranadb.loader import load_native
 
+## Persistent SQLite WAL-backed LRU cache for binary buffers.
 class BlobCache:
+    ## Initializes a `BlobCache` wrapper around an opened native cache handle.
+    ## @param lib: Native FFI library handle returned by `load_native`.
+    ## @param handle: Native pointer to the opened SQLite blob cache instance.
+    ## @param path: Filesystem path to the backing SQLite cache database.
+    ## @param max_mb: Configured maximum cache size budget in megabytes.
     def __init__(lib: int, handle: int, path: str, max_mb: int):
         self.lib = lib
         self.handle = handle
@@ -17,12 +26,19 @@ class BlobCache:
         self.max_mb = max_mb
         self.closed = false
 
+    ## Synchronously inserts or replaces a binary buffer under `key`.
+    ## @param key: Unique string key identifying the cached blob.
+    ## @param buf: Binary buffer containing the payload bytes to store.
+    ## @returns Non-negative integer status code from `kdb_cache_put` (raises on failure).
     def put_sync(key: str, buf) -> int:
         rc = call_ptr_cstr_buf_i64(self.lib, "kdb_cache_put", self.handle, key, buf)
         if rc < 0:
             raise "BlobCache put failed for key: " + key
         return rc
 
+    ## Synchronously retrieves the cached binary buffer for `key`.
+    ## @param key: Unique string key to look up.
+    ## @returns Newly allocated `bytes` buffer with the cached payload, or `none` on cache miss.
     def get_sync(key: str):
         sz = call_ptr_cstr_i64(self.lib, "kdb_cache_size", self.handle, key)
         if sz < 0:
@@ -33,12 +49,16 @@ class BlobCache:
             return none
         return buf
 
+    ## Synchronously queries current cache entry count and total byte usage.
+    ## @returns Dictionary containing `"count"` (entry count) and `"bytes"` (total stored bytes).
     def stats_sync() -> dict:
         return {
             "count": call_ptr_i64_i64(self.lib, "kdb_cache_stats", self.handle, 0, 0),
             "bytes": call_ptr_i64_i64(self.lib, "kdb_cache_stats", self.handle, 1, 0)
         }
 
+    ## Synchronously closes the native cache handle and releases its pointer if open.
+    ## @returns `none`.
     def close_sync():
         if not self.closed:
             call_void_ptr(self.lib, "kdb_cache_close", self.handle)
@@ -48,27 +68,50 @@ class BlobCache:
 
     # --- Pure-Async Public API ---
 
+    ## Asynchronously inserts or replaces a binary buffer under `key`.
+    ## @param key: Unique string key identifying the cached blob.
+    ## @param buf: Binary buffer containing the payload bytes to store.
+    ## @returns Async task resolving to the non-negative integer status code from `put_sync`.
     def put(key: str, buf):
         return async _cache_put_sync(self, key, buf)
 
+    ## Asynchronously retrieves the cached binary buffer for `key`.
+    ## @param key: Unique string key to look up.
+    ## @returns Async task resolving to a `bytes` buffer, or `none` on cache miss.
     def fetch(key: str):
         return async _cache_get_sync(self, key)
 
+    ## Asynchronously queries the byte size of the cached blob for `key` without copying data.
+    ## @param key: Unique string key to inspect.
+    ## @returns Async task resolving to the blob size in bytes, or a negative integer if absent.
     def size(key: str):
         return async _cache_size_sync(self, key)
 
+    ## Asynchronously checks whether `key` currently exists in the cache.
+    ## @param key: Unique string key to test.
+    ## @returns Async task resolving to `true` if `key` is cached, otherwise `false`.
     def has(key: str):
         return async _cache_has_sync(self, key)
 
+    ## Asynchronously deletes the cached entry for `key`.
+    ## @param key: Unique string key to remove.
+    ## @returns Async task resolving to the integer status code from `kdb_cache_delete`.
     def delete(key: str):
         return async _cache_del_sync(self, key)
 
+    ## Asynchronously evicts least-recently-used entries until usage fits within `max_bytes`.
+    ## @param max_bytes: Target byte limit, or `-1` to enforce the cache's configured `max_mb` budget.
+    ## @returns Async task resolving to the integer eviction result from `kdb_cache_evict`.
     def evict_lru(max_bytes: int = -1):
         return async _cache_evict_sync(self, max_bytes)
 
+    ## Asynchronously queries current cache entry count and total byte usage.
+    ## @returns Async task resolving to a dictionary with `"count"` and `"bytes"` keys.
     def stats():
         return async _cache_stats_sync(self)
 
+    ## Asynchronously closes the cache handle and releases native resources.
+    ## @returns Async task resolving to `none`.
     def close():
         return async _cache_close_sync(self)
 
@@ -104,5 +147,10 @@ def _open_cache_sync(path: str, max_mb: int, lib_path: str) -> BlobCache:
         raise "BlobCache failed to open: " + path
     return BlobCache(lib, handle, path, max_mb)
 
+## Asynchronously opens a persistent SQLite WAL LRU `BlobCache` at `path`.
+## @param path: Filesystem path to the cache SQLite database file.
+## @param max_mb: Maximum on-disk LRU budget in megabytes (default `512`).
+## @param lib_path: Optional explicit path to the native KiranaDB shared library.
+## @returns Async task resolving to an open `BlobCache` instance.
 def open_blob_cache(path: str, max_mb: int = 512, lib_path: str = ""):
     return async _open_cache_sync(path, max_mb, lib_path)

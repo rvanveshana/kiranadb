@@ -1,5 +1,10 @@
 # kirana: language=en
-# kiranadb/queryset.krn — Pure-async lazy chainable Django-style QuerySet.
+## kiranadb.queryset — Pure-async lazy chainable Django-style QuerySet.
+##
+## Provides immutable query builder methods (`filter`, `where_eq`, `exclude`, `order_by`,
+## `limit`, `offset`, `select`) and non-blocking async execution terminators (`all`,
+## `values`, `first`, `by_pk`, `count`, `exists`, `create`, `bulk_create`, `update`,
+## `bulk_update`, `delete`).
 
 from kiranadb.model import ModelSpec, Record
 
@@ -9,7 +14,16 @@ def _copy_list(src: list) -> list:
         out.append(x)
     return out
 
+## Immutable, lazy, chainable ORM query builder and async executor for a `ModelSpec`.
 class QuerySet:
+    ## Initializes a `QuerySet` bound to `db` and `spec` with optional query clauses.
+    ## @param db: Open `Database` instance exposing `.driver`.
+    ## @param spec: `ModelSpec` describing the target table and fields.
+    ## @param wheres: Optional list of filter condition dicts.
+    ## @param orders: Optional list of SQL `ORDER BY` expression strings.
+    ## @param lim: Row limit (`-1` for unlimited, default `-1`).
+    ## @param off: Row offset (default `0`).
+    ## @param select_cols: Optional list of column names to project instead of `*`.
     def __init__(db, spec: ModelSpec, wheres: list = none, orders: list = none,
                  lim: int = -1, off: int = 0, select_cols: list = none):
         self.db = db
@@ -23,6 +37,11 @@ class QuerySet:
     def _clone(wheres: list, orders: list, lim: int, off: int, sel: list) -> QuerySet:
         return QuerySet(self.db, self.spec, wheres, orders, lim, off, sel)
 
+    ## Returns a cloned `QuerySet` with an added positive `WHERE` predicate.
+    ## @param field: Model field name to filter on (raises if unknown).
+    ## @param op: Comparison operator (`"="`, `"!="`, `"<"`, `"<="`, `">"`, `">="`, `"isnull"`, `"in"`, `"contains"`, `"startswith"`).
+    ## @param value: Operand value encoded via the field's `to_db` converter.
+    ## @returns New `QuerySet` including the filter condition.
     def filter(field: str, op: str, value) -> QuerySet:
         if not self.spec.has_field(field):
             raise "QuerySet unknown field '" + field + "' on '" + self.spec.table + "'"
@@ -30,12 +49,20 @@ class QuerySet:
         w.append({"field": field, "op": op, "val": value, "neg": false})
         return self._clone(w, _copy_list(self.orders), self.limit_val, self.offset_val, _copy_list(self.select_cols))
 
+    ## Returns a cloned `QuerySet` chaining equality (`"="`) filters for all entries in `pairs`.
+    ## @param pairs: Dictionary mapping model field names to required values.
+    ## @returns New `QuerySet` with all equality predicates applied.
     def where_eq(pairs: dict) -> QuerySet:
         qs = self
         for k in pairs.keys():
             qs = qs.filter(k, "=", pairs[k])
         return qs
 
+    ## Returns a cloned `QuerySet` with an added negated (`NOT (...)`) `WHERE` predicate.
+    ## @param field: Model field name to filter on (raises if unknown).
+    ## @param op: Comparison operator (`"="`, `"!="`, `"<"`, `"<="`, `">"`, `">="`, `"isnull"`, `"in"`, `"contains"`, `"startswith"`).
+    ## @param value: Operand value encoded via the field's `to_db` converter.
+    ## @returns New `QuerySet` including the negated condition.
     def exclude(field: str, op: str, value) -> QuerySet:
         if not self.spec.has_field(field):
             raise "QuerySet unknown field '" + field + "' on '" + self.spec.table + "'"
@@ -43,6 +70,9 @@ class QuerySet:
         w.append({"field": field, "op": op, "val": value, "neg": true})
         return self._clone(w, _copy_list(self.orders), self.limit_val, self.offset_val, _copy_list(self.select_cols))
 
+    ## Returns a cloned `QuerySet` with an appended `ORDER BY` clause.
+    ## @param field_spec: Model field name for ascending order, or `"-field"` for descending order (raises if unknown).
+    ## @returns New `QuerySet` with the ordering appended.
     def order_by(field_spec: str) -> QuerySet:
         desc = false
         fname = field_spec
@@ -55,15 +85,26 @@ class QuerySet:
         o.append('"' + fname + '" ' + ("DESC" if desc else "ASC"))
         return self._clone(_copy_list(self.wheres), o, self.limit_val, self.offset_val, _copy_list(self.select_cols))
 
+    ## Returns a cloned `QuerySet` capped to at most `n` returned rows.
+    ## @param n: Maximum number of rows (`LIMIT n`).
+    ## @returns New `QuerySet` with the updated limit.
     def limit(n: int) -> QuerySet:
         return self._clone(_copy_list(self.wheres), _copy_list(self.orders), n, self.offset_val, _copy_list(self.select_cols))
 
+    ## Returns a cloned `QuerySet` skipping the first `n` matching rows.
+    ## @param n: Number of rows to skip (`OFFSET n`).
+    ## @returns New `QuerySet` with the updated offset.
     def offset(n: int) -> QuerySet:
         return self._clone(_copy_list(self.wheres), _copy_list(self.orders), self.limit_val, n, _copy_list(self.select_cols))
 
+    ## Returns a cloned `QuerySet` projecting only the specified column names.
+    ## @param cols: List of column names to include in the `SELECT` list.
+    ## @returns New `QuerySet` with the column projection applied.
     def select(cols: list) -> QuerySet:
         return self._clone(_copy_list(self.wheres), _copy_list(self.orders), self.limit_val, self.offset_val, _copy_list(cols))
 
+    ## Compiles all accumulated filter predicates into a parameterized SQL `WHERE` clause.
+    ## @returns Dictionary containing `"sql"` (`" WHERE ..."` or `""`) and `"params"` (bound parameter list).
     def build_where() -> dict:
         if self.wheres.length() == 0:
             return {"sql": "", "params": []}
@@ -105,6 +146,8 @@ class QuerySet:
             clauses.append(expr)
         return {"sql": " WHERE " + " AND ".join(clauses), "params": params}
 
+    ## Compiles the complete parameterized `SELECT` SQL query for this `QuerySet`.
+    ## @returns Dictionary containing `"sql"` (terminated SQL string) and `"params"` (bound parameter list).
     def build_select_sql() -> dict:
         cols_sql = "*"
         if self.select_cols.length() > 0:
@@ -126,36 +169,64 @@ class QuerySet:
 
     # --- Pure-Async Terminators ---
 
+    ## Asynchronously executes the query and returns all matching rows as hydrated `Record` instances.
+    ## @returns Async task resolving to a `list` of `Record` objects.
     def all():
         return async _qs_all_sync(self)
 
+    ## Asynchronously executes the query and returns all matching rows as plain dictionaries.
+    ## @returns Async task resolving to a `list` of field dictionaries.
     def values():
         return async _qs_values_sync(self)
 
+    ## Asynchronously executes the query with `LIMIT 1` and returns the first matching record.
+    ## @returns Async task resolving to a `Record`, or `none` if no rows match.
     def first():
         return async _qs_first_sync(self)
 
+    ## Asynchronously fetches a single record matching primary key `pk_val`.
+    ## @param pk_val: Primary key value to look up.
+    ## @returns Async task resolving to the matching `Record` (raises `"DoesNotExist"` if not found).
     def by_pk(pk_val):
         return async _qs_get_sync(self, pk_val)
 
+    ## Asynchronously counts the total number of rows matching the current `WHERE` filters.
+    ## @returns Async task resolving to the integer row count.
     def count():
         return async _qs_count_sync(self)
 
+    ## Asynchronously checks whether at least one row matches the current `WHERE` filters.
+    ## @returns Async task resolving to `true` if any row matches, otherwise `false`.
     def exists():
         return async _qs_exists_sync(self)
 
+    ## Asynchronously inserts a new record into the table using `data` and model defaults.
+    ## @param data: Dictionary of field names to values for the new row.
+    ## @returns Async task resolving to the newly created `Record` (with auto-increment PK populated).
     def create(data: dict):
         return async _qs_create_sync(self, data)
 
+    ## Asynchronously inserts multiple rows in a single batched transaction.
+    ## @param rows: List of field-value dictionaries to insert.
+    ## @returns Async task resolving to the integer number of inserted rows (`0` if `rows` is empty).
     def bulk_create(rows: list):
         return async _qs_bulk_create_sync(self, rows)
 
+    ## Asynchronously updates all rows matching the current `WHERE` filters with values from `patch`.
+    ## @param patch: Dictionary mapping model field names to new values (raises on unknown fields).
+    ## @returns Async task resolving to the integer number of updated rows (`0` if `patch` is empty).
     def update(patch: dict):
         return async _qs_update_sync(self, patch)
 
+    ## Asynchronously applies `patch` to all rows whose primary key is in `pks`.
+    ## @param pks: List of primary key values to update.
+    ## @param patch: Dictionary mapping model field names to new values.
+    ## @returns Async task resolving to the integer number of updated rows (`0` if `pks` is empty).
     def bulk_update(pks: list, patch: dict):
         return async _qs_bulk_update_sync(self, pks, patch)
 
+    ## Asynchronously deletes all rows matching the current `WHERE` filters.
+    ## @returns Async task resolving to the integer number of deleted rows.
     def delete():
         return async _qs_delete_sync(self)
 

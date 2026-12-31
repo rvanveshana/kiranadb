@@ -1,7 +1,8 @@
 # kirana: language=en
-# kiranadb/migrator.krn — Django-style Pure-Async Auto-Migration Engine.
-# Introspects live SQLite schema (sqlite_master, PRAGMA table_info, PRAGMA index_list),
-# computes diffs, safely applies DDL/rebuilds in a transaction, and logs in _kiranadb_migrations.
+## kiranadb.migrator — Django-style Pure-Async Auto-Migration Engine.
+##
+## Introspects live SQLite schema (`sqlite_master`, `PRAGMA table_info`, `PRAGMA index_list`),
+## computes diffs, safely applies DDL/rebuilds in a transaction, and logs in `_kiranadb_migrations`.
 
 from kirana.time import now_ms
 from kiranadb.model import ModelSpec
@@ -174,12 +175,25 @@ def _apply_migrations_sync(drv, models: list, allow_destructive: bool, dry_run: 
     drv.exec_sync("PRAGMA foreign_keys=ON;")
     return {"applied": applied_sql, "skipped": skipped, "warnings": plan["warnings"], "plan": ops}
 
+## Asynchronously computes the migration plan needed to sync the live SQLite schema with `models`.
+## @param db: Open `Database` instance exposing `.driver`.
+## @param models: List of `ModelSpec` definitions to diff against the live database schema.
+## @returns Async task resolving to a dictionary with `"operations"` (planned operation dicts) and `"warnings"` (warning strings).
 def plan_migrations(db, models: list):
     return async _compute_plan_sync(db.driver, models)
 
+## Asynchronously computes and applies schema migrations for `models` inside a transaction.
+## @param db: Open `Database` instance exposing `.driver`.
+## @param models: List of `ModelSpec` definitions to migrate.
+## @param allow_destructive: Permit table rebuilds that drop columns removed from a model (default `false`).
+## @param dry_run: Compute and return the migration plan without executing DDL statements (default `false`).
+## @returns Async task resolving to a summary dict with `"applied"`, `"skipped"`, `"warnings"`, and `"plan"` keys.
 def auto_migrate(db, models: list, allow_destructive: bool = false, dry_run: bool = false):
     return async _apply_migrations_sync(db.driver, models, allow_destructive, dry_run)
 
+## Asynchronously retrieves all applied migration records from `_kiranadb_migrations`.
+## @param db: Open `Database` instance exposing `.driver`.
+## @returns Async task resolving to a `list` of row dicts (`"id"`, `"name"`, `"sql"`, `"applied_at"`) ordered by `id` ascending.
 def migration_history(db):
     return async _history_sync(db.driver)
 

@@ -1,8 +1,14 @@
 # kirana: language=en
-# kiranadb/loader.krn — Cross-OS native kiranadb library discovery (runtime-cached by kirana.ffi).
+## kiranadb.loader — Cross-OS native kiranadb library discovery (runtime-cached by kirana.ffi).
+##
+## Resolves and loads the native KiranaDB shared library (`.dll`, `.so`, or `.dylib`)
+## across explicit paths, the `KIRANADB_LIB` environment variable, and standard build paths.
 
 from kirana.ffi import open as ffi_open
 
+## Locates and opens the native KiranaDB shared library via `kirana.ffi.open`.
+## @param explicit_path: Optional explicit library path checked first before `KIRANADB_LIB` and default search paths.
+## @returns Non-negative integer FFI library handle (raises if no candidate library can be loaded).
 def load_native(explicit_path: str = "") -> int:
     candidates = []
     if explicit_path != "":

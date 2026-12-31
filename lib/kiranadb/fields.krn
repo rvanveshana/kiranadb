@@ -1,9 +1,26 @@
 # kirana: language=en
-# kiranadb/fields.krn — Django-style declarative ORM Field descriptors.
+## kiranadb.fields — Django-style declarative ORM Field descriptors.
+##
+## Defines the `Field` column descriptor and convenience factory functions
+## (`IntField`, `FloatField`, `TextField`, `BoolField`, `BlobField`, `JsonField`,
+## `DateTimeField`, `ForeignKey`) for SQLite DDL generation and value serialization.
 
 from kirana.json import encode as json_encode, decode as json_decode
 
+## Declarative column schema descriptor controlling SQLite DDL generation and value conversion.
 class Field:
+    ## Initializes a typed column `Field` specification.
+    ## @param kind: Logical field kind (`"int"`, `"float"`, `"text"`, `"bool"`, `"blob"`, `"json"`, or `"datetime"`).
+    ## @param primary_key: Mark this column as the table primary key (default `false`).
+    ## @param auto_increment: Enable SQLite `AUTOINCREMENT` on integer primary keys (default `false`).
+    ## @param nullable: Allow `NULL` values in this column (default `false`).
+    ## @param unique: Enforce a `UNIQUE` constraint on this column (default `false`).
+    ## @param index: Automatically create a secondary index on this column (default `false`).
+    ## @param default: Default value used when omitted on insert (default `none`).
+    ## @param has_default: Whether `default` should be emitted as a SQL `DEFAULT` clause and applied on insert.
+    ## @param ref_table: Referenced foreign table name, or `""` if not a foreign key.
+    ## @param ref_col: Referenced column name in `ref_table` (default `"id"`).
+    ## @param on_delete: Foreign key `ON DELETE` referential action (default `"SET NULL"`).
     def __init__(kind: str, primary_key: bool = false, auto_increment: bool = false,
                  nullable: bool = false, unique: bool = false, index: bool = false,
                  default = none, has_default: bool = false, ref_table: str = "",
@@ -20,6 +37,8 @@ class Field:
         self.ref_col = ref_col
         self.on_delete = on_delete
 
+    ## Maps this field's logical `kind` to its SQLite storage affinity type.
+    ## @returns One of `"INTEGER"`, `"REAL"`, `"BLOB"`, or `"TEXT"`.
     def sql_type() -> str:
         if self.kind == "int" or self.kind == "bool" or self.kind == "datetime":
             return "INTEGER"
@@ -29,6 +48,8 @@ class Field:
             return "BLOB"
         return "TEXT"
 
+    ## Formats this field's default value as a SQLite `DEFAULT` literal expression.
+    ## @returns SQL literal string (e.g., `"0"`, `"NULL"`, `"'text'"`), or `""` when `has_default` is `false`.
     def default_sql() -> str:
         if not self.has_default:
             return ""
@@ -44,6 +65,9 @@ class Field:
         raw = str(self.default).replace("'", "''")
         return "'" + raw + "'"
 
+    ## Generates the SQLite column DDL definition fragment for `col_name`.
+    ## @param col_name: Column name to quote and define.
+    ## @returns SQLite column definition string including type, constraints, default, and foreign key clause.
     def column_ddl(col_name: str) -> str:
         parts = ['"' + col_name + '"', self.sql_type()]
         if self.primary_key:
@@ -62,6 +86,9 @@ class Field:
             parts.append('REFERENCES "' + self.ref_table + '"("' + self.ref_col + '") ON DELETE ' + self.on_delete)
         return " ".join(parts)
 
+    ## Converts a Kirana runtime value into its SQLite bind representation.
+    ## @param val: Kirana value to encode (or `none`).
+    ## @returns Encoded value suitable for SQLite binding (`bool` as `0`/`1`, `json` as JSON string).
     def to_db(val):
         if val is none:
             return none
@@ -71,6 +98,9 @@ class Field:
             return json_encode(val)
         return val
 
+    ## Converts a raw value read from SQLite back into its typed Kirana representation.
+    ## @param val: Raw database column value (or `none`).
+    ## @returns Decoded Kirana value (`bool` from integer, parsed JSON object/list from string).
     def from_db(val):
         if val is none:
             return none
@@ -84,37 +114,83 @@ class Field:
             return val
         return val
 
+## Creates an `INTEGER` column field specification.
+## @param primary_key: Mark column as the table primary key (default `false`).
+## @param auto_increment: Enable SQLite `AUTOINCREMENT` on the primary key (default `false`).
+## @param nullable: Allow `NULL` values (default `false`).
+## @param unique: Enforce a `UNIQUE` constraint (default `false`).
+## @param index: Create a secondary B-tree index (default `false`).
+## @param default: Optional default integer value (default `none`).
+## @returns Configured `Field` instance of kind `"int"`.
 def IntField(primary_key: bool = false, auto_increment: bool = false,
              nullable: bool = false, unique: bool = false, index: bool = false,
              default = none) -> Field:
     hd = default != none or nullable
     return Field("int", primary_key, auto_increment, nullable, unique, index, default, hd)
 
+## Creates a 64-bit `REAL` floating-point column field specification.
+## @param nullable: Allow `NULL` values (default `false`).
+## @param unique: Enforce a `UNIQUE` constraint (default `false`).
+## @param index: Create a secondary B-tree index (default `false`).
+## @param default: Optional default float value (default `none`).
+## @returns Configured `Field` instance of kind `"float"`.
 def FloatField(nullable: bool = false, unique: bool = false, index: bool = false,
                default = none) -> Field:
     hd = default != none or nullable
     return Field("float", false, false, nullable, unique, index, default, hd)
 
+## Creates a UTF-8 `TEXT` column field specification.
+## @param primary_key: Mark column as the table primary key (default `false`).
+## @param nullable: Allow `NULL` values (default `false`).
+## @param unique: Enforce a `UNIQUE` constraint (default `false`).
+## @param index: Create a secondary B-tree index (default `false`).
+## @param default: Optional default string value (default `none`).
+## @returns Configured `Field` instance of kind `"text"`.
 def TextField(primary_key: bool = false, nullable: bool = false, unique: bool = false,
               index: bool = false, default = none) -> Field:
     hd = default != none or nullable
     return Field("text", primary_key, false, nullable, unique, index, default, hd)
 
+## Creates a boolean column field specification stored as SQLite `INTEGER` (`0`/`1`).
+## @param nullable: Allow `NULL` values (default `false`).
+## @param index: Create a secondary B-tree index (default `false`).
+## @param default: Default boolean value (default `false`).
+## @returns Configured `Field` instance of kind `"bool"`.
 def BoolField(nullable: bool = false, index: bool = false, default = false) -> Field:
     return Field("bool", false, false, nullable, false, index, default, true)
 
+## Creates a binary `BLOB` column field specification.
+## @param nullable: Allow `NULL` values (default `true`).
+## @returns Configured `Field` instance of kind `"blob"`.
 def BlobField(nullable: bool = true) -> Field:
     return Field("blob", false, false, nullable, false, false, none, nullable)
 
+## Creates a JSON column field specification stored as `TEXT` and auto-serialized via `kirana.json`.
+## @param nullable: Allow `NULL` values (default `false`).
+## @param default: Optional default value; defaults to `{}` when `none` and `nullable` is `false`.
+## @returns Configured `Field` instance of kind `"json"`.
 def JsonField(nullable: bool = false, default = none) -> Field:
     d = default
     if d is none and not nullable:
         d = {}
     return Field("json", false, false, nullable, false, false, d, true)
 
+## Creates a timestamp column field specification stored as SQLite `INTEGER`.
+## @param nullable: Allow `NULL` values (default `false`).
+## @param index: Create a secondary B-tree index (default `false`).
+## @param default: Default timestamp integer value (default `0`).
+## @returns Configured `Field` instance of kind `"datetime"`.
 def DateTimeField(nullable: bool = false, index: bool = false, default = 0) -> Field:
     return Field("datetime", false, false, nullable, false, index, default, true)
 
+## Creates a foreign key column field specification referencing `ref_table(ref_col)`.
+## @param ref_table: Target referenced SQLite table name.
+## @param ref_col: Target referenced column name (default `"id"`).
+## @param kind: Logical column type matching the referenced key (default `"text"`).
+## @param nullable: Allow `NULL` values (default `true`).
+## @param index: Automatically create a secondary index on the foreign key column (default `true`).
+## @param on_delete: SQLite `ON DELETE` referential action (default `"SET NULL"`).
+## @returns Configured `Field` instance with foreign key metadata.
 def ForeignKey(ref_table: str, ref_col: str = "id", kind: str = "text",
                nullable: bool = true, index: bool = true,
                on_delete: str = "SET NULL") -> Field:

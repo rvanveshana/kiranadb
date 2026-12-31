@@ -1,9 +1,17 @@
 # kirana: language=en
-# kiranadb/model.krn — ModelSpec schema definition and ORM Record instances.
+## kiranadb.model — ModelSpec schema definition and ORM Record instances.
+##
+## Defines `ModelSpec` for table DDL, index specs, row hydration, and insert validation,
+## along with `Record` instances supporting active-record `save` and `delete`.
 
 from kiranadb.fields import Field
 
+## Schema descriptor for a KiranaDB ORM table, its fields, primary key, and indexes.
 class ModelSpec:
+    ## Initializes a `ModelSpec` for `table` with typed `fields` and optional composite indexes.
+    ## @param table: SQLite table name.
+    ## @param fields: Dictionary mapping column names to `Field` descriptors.
+    ## @param composite_indexes: Optional list of column-name lists defining multi-column indexes.
     def __init__(table: str, fields: dict, composite_indexes: list = none):
         self.table = table
         self.fields = fields
@@ -16,12 +24,21 @@ class ModelSpec:
                 self.pk_name = name
                 break
 
+    ## Returns the `Field` descriptor registered for column `name`.
+    ## @param name: Column name defined on this model.
+    ## @returns Corresponding `Field` instance.
     def field(name: str) -> Field:
         return self.fields[name]
 
+    ## Checks whether `name` is a declared column on this model.
+    ## @param name: Column name to check.
+    ## @returns `true` if `name` exists in `self.fields`, otherwise `false`.
     def has_field(name: str) -> bool:
         return self.fields.contains(name)
 
+    ## Generates the `CREATE TABLE IF NOT EXISTS` SQL DDL statement for this model.
+    ## @param table_override: Optional alternate table name (e.g., temporary table during rebuilds).
+    ## @returns Complete SQLite `CREATE TABLE` DDL string.
     def create_table_sql(table_override: str = "") -> str:
         tbl = table_override if table_override != "" else self.table
         defs = []
@@ -30,6 +47,8 @@ class ModelSpec:
             defs.append(f.column_ddl(name))
         return 'CREATE TABLE IF NOT EXISTS "' + tbl + '" (' + ", ".join(defs) + ");"
 
+    ## Builds secondary single-column and composite index specifications for this model.
+    ## @returns List of index spec dictionaries containing `"name"`, `"columns"`, and `"unique"` keys.
     def index_specs() -> list:
         out = []
         for name in self.field_names:
@@ -42,6 +61,9 @@ class ModelSpec:
             out.append({"name": idx_name, "columns": cols, "unique": false})
         return out
 
+    ## Hydrates a raw SQLite row dictionary into a typed `Record` using field `from_db` converters.
+    ## @param row: Dictionary mapping column names to raw values returned by the driver.
+    ## @returns Hydrated `Record` bound to this `ModelSpec`.
     def hydrate(row: dict) -> Record:
         data = {}
         for name in self.field_names:
@@ -51,6 +73,9 @@ class ModelSpec:
                 data[name] = self.fields[name].default
         return Record(self, data)
 
+    ## Validates and encodes field values from `data` for an `INSERT` statement.
+    ## @param data: Dictionary of column names to Kirana values to insert.
+    ## @returns Dictionary with `"cols"` (column name list) and `"vals"` (SQLite-encoded parameter list).
     def prepare_insert(data: dict) -> dict:
         cols = []
         vals = []
@@ -71,34 +96,56 @@ class ModelSpec:
                 raise "KiranaDB missing required field '" + name + "' on model '" + self.table + "'"
         return {"cols": cols, "vals": vals}
 
+## Active-record ORM entity holding typed field data bound to a `ModelSpec`.
 class Record:
+    ## Initializes a `Record` with its schema `spec` and field value dictionary `data`.
+    ## @param spec: `ModelSpec` describing this record's table and fields.
+    ## @param data: Dictionary mapping field names to decoded Kirana values.
     def __init__(spec: ModelSpec, data: dict):
         self.spec = spec
         self.data = data
 
+    ## Retrieves the value of field `name`, returning `fallback` if not present.
+    ## @param name: Field name to read.
+    ## @param fallback: Value returned when `name` is absent from `self.data` (default `none`).
+    ## @returns Stored field value or `fallback`.
     def get(name: str, fallback = none):
         if self.data.contains(name):
             return self.data[name]
         return fallback
 
+    ## Updates field `name` in memory after verifying it exists on `self.spec`.
+    ## @param name: Field name to set (raises if unknown on the model).
+    ## @param value: New field value.
+    ## @returns This `Record` instance (`self`) for method chaining.
     def set(name: str, value):
         if not self.spec.has_field(name):
             raise "Unknown field '" + name + "' on model '" + self.spec.table + "'"
         self.data[name] = value
         return self
 
+    ## Returns this record's current primary key value.
+    ## @returns Value of `self.spec.pk_name`, or `none` if unset.
     def pk():
         return self.data.get(self.spec.pk_name)
 
+    ## Returns a shallow dictionary copy of this record's field values.
+    ## @returns New `dict` containing all keys and values from `self.data`.
     def to_dict() -> dict:
         out = {}
         for k in self.data.keys():
             out[k] = self.data[k]
         return out
 
+    ## Asynchronously persists this record to `db` via `UPDATE` (if existing PK) or `INSERT`.
+    ## @param db: Open `Database` instance exposing `.driver`.
+    ## @returns Async task resolving to this `Record` (with auto-increment PK populated on insert).
     def save(db):
         return async _save_record_sync(db, self)
 
+    ## Asynchronously deletes this record from `db` by its primary key.
+    ## @param db: Open `Database` instance exposing `.driver`.
+    ## @returns Async task resolving to the integer number of deleted rows (`0` if PK is `none`).
     def delete(db):
         return async _delete_record_sync(db, self)
 
@@ -142,5 +189,10 @@ def _delete_record_sync(db, rec: Record) -> int:
     res = db.driver.execute_sync(sql, [spec.fields[pk_name].to_db(pk_val)])
     return res["changes"]
 
+## Creates a `ModelSpec` schema definition for use with `Database.objects` and `auto_migrate`.
+## @param table: SQLite table name.
+## @param fields: Dictionary mapping column names to `Field` descriptors.
+## @param composite_indexes: Optional list of multi-column index column-name lists.
+## @returns Constructed `ModelSpec` instance.
 def define_model(table: str, fields: dict, composite_indexes: list = none) -> ModelSpec:
     return ModelSpec(table, fields, composite_indexes)
