@@ -43,7 +43,7 @@ atomic transactions, and high-speed binary thumbnail caching (`BlobCache`).","ur
 <div class="sig-sm"><span class="kind-pill kind-mth">METHOD</span> <span class="kw">def</span> <strong>__init__</strong>(<span class="args">driver: SqliteDriver</span>)</div>
 <div class="kdoc-summary"><p>Wraps a connected <code>SqliteDriver</code> (prefer calling <code>await open_db(path)</code>).</p></div>
 <div class="kdoc-sec"><h4>Parameters</h4><div class="table-wrap"><table class="param-table"><thead><tr><th>Parameter</th><th>Description</th></tr></thead><tbody>
-<tr><td><code>driver</code></td><td>Underlying WAL-mode `SqliteDriver`.</td></tr>
+<tr><td><code>driver</code></td><td>Underlying WAL-mode <code>SqliteDriver</code>.</td></tr>
 </tbody></table></div></div>
 </div>
 <div class="method-item" id="Database.version">
@@ -55,9 +55,9 @@ atomic transactions, and high-speed binary thumbnail caching (`BlobCache`).","ur
 <div class="sig-sm"><span class="kind-pill kind-mth">METHOD</span> <span class="kw">def</span> <strong>objects</strong>(<span class="args">spec: ModelSpec</span>) <span class="arr">-&gt;</span> <span class="ty">QuerySet</span></div>
 <div class="kdoc-summary"><p>Returns a chainable Django-style <code>QuerySet</code> bound to <code>spec</code> for filtering, sorting, and updates.</p></div>
 <div class="kdoc-sec"><h4>Parameters</h4><div class="table-wrap"><table class="param-table"><thead><tr><th>Parameter</th><th>Description</th></tr></thead><tbody>
-<tr><td><code>spec</code></td><td>`ModelSpec` created with `define_model(...)`.</td></tr>
+<tr><td><code>spec</code></td><td><code>ModelSpec</code> created with <code>define_model(...)</code>.</td></tr>
 </tbody></table></div></div>
-<div class="kdoc-ret"><span class="ret-lbl">Returns</span> <span>Chainable `QuerySet`.</span></div>
+<div class="kdoc-ret"><span class="ret-lbl">Returns</span> <span>Chainable <code>QuerySet</code>.</span></div>
 </div>
 <div class="method-item" id="Database.exec">
 <div class="sig-sm"><span class="kind-pill kind-mth">METHOD</span> <span class="kw">def</span> <strong>exec</strong>(<span class="args">sql: str</span>)</div>
@@ -71,10 +71,10 @@ atomic transactions, and high-speed binary thumbnail caching (`BlobCache`).","ur
 <div class="sig-sm"><span class="kind-pill kind-mth">METHOD</span> <span class="kw">def</span> <strong>query</strong>(<span class="args">sql: str, params = none</span>)</div>
 <div class="kdoc-summary"><p>Executes a parameterized <code>SELECT</code> query asynchronously and returns all matching row dicts.</p></div>
 <div class="kdoc-sec"><h4>Parameters</h4><div class="table-wrap"><table class="param-table"><thead><tr><th>Parameter</th><th>Description</th></tr></thead><tbody>
-<tr><td><code>sql</code></td><td>Parameterized SQL query using `?` placeholders.</td></tr>
+<tr><td><code>sql</code></td><td>Parameterized SQL query using <code>?</code> placeholders.</td></tr>
 <tr><td><code>params</code></td><td>Optional list of bound parameter values.</td></tr>
 </tbody></table></div></div>
-<div class="kdoc-ret"><span class="ret-lbl">Returns</span> <span>Async task yielding a `list[dict]`.</span></div>
+<div class="kdoc-ret"><span class="ret-lbl">Returns</span> <span>Async task yielding a <code>list[dict]</code>.</span></div>
 </div>
 <div class="method-item" id="Database.fetch_one">
 <div class="sig-sm"><span class="kind-pill kind-mth">METHOD</span> <span class="kw">def</span> <strong>fetch_one</strong>(<span class="args">sql: str, params = none</span>)</div>
@@ -83,7 +83,7 @@ atomic transactions, and high-speed binary thumbnail caching (`BlobCache`).","ur
 <tr><td><code>sql</code></td><td>Parameterized SQL query.</td></tr>
 <tr><td><code>params</code></td><td>Optional bound parameters.</td></tr>
 </tbody></table></div></div>
-<div class="kdoc-ret"><span class="ret-lbl">Returns</span> <span>Async task yielding `dict | none`.</span></div>
+<div class="kdoc-ret"><span class="ret-lbl">Returns</span> <span>Async task yielding <code>dict | none</code>.</span></div>
 </div>
 <div class="method-item" id="Database.execute">
 <div class="sig-sm"><span class="kind-pill kind-mth">METHOD</span> <span class="kw">def</span> <strong>execute</strong>(<span class="args">sql: str, params = none</span>)</div>
@@ -107,7 +107,7 @@ atomic transactions, and high-speed binary thumbnail caching (`BlobCache`).","ur
 <div class="sig-sm"><span class="kind-pill kind-mth">METHOD</span> <span class="kw">def</span> <strong>atomic</strong>(<span class="args">fn</span>)</div>
 <div class="kdoc-summary"><p>Runs <code>fn(db)</code> inside an atomic <code>BEGIN IMMEDIATE</code> / <code>COMMIT</code> transaction, rolling back automatically on error.</p></div>
 <div class="kdoc-sec"><h4>Parameters</h4><div class="table-wrap"><table class="param-table"><thead><tr><th>Parameter</th><th>Description</th></tr></thead><tbody>
-<tr><td><code>fn</code></td><td>Callback receiving `db`.</td></tr>
+<tr><td><code>fn</code></td><td>Callback receiving <code>db</code>.</td></tr>
 </tbody></table></div></div>
 <div class="kdoc-ret"><span class="ret-lbl">Returns</span> <span>Async task yielding the callback's return value.</span></div>
 </div>
@@ -115,7 +115,7 @@ atomic transactions, and high-speed binary thumbnail caching (`BlobCache`).","ur
 <div class="sig-sm"><span class="kind-pill kind-mth">METHOD</span> <span class="kw">def</span> <strong>plan_migrations</strong>(<span class="args">models: list</span>)</div>
 <div class="kdoc-summary"><p>Computes the SQL migration steps required to bring the live database in sync with <code>models</code> without applying them.</p></div>
 <div class="kdoc-sec"><h4>Parameters</h4><div class="table-wrap"><table class="param-table"><thead><tr><th>Parameter</th><th>Description</th></tr></thead><tbody>
-<tr><td><code>models</code></td><td>List of `ModelSpec` definitions.</td></tr>
+<tr><td><code>models</code></td><td>List of <code>ModelSpec</code> definitions.</td></tr>
 </tbody></table></div></div>
 <div class="kdoc-ret"><span class="ret-lbl">Returns</span> <span>Planned list of migration SQL statements.</span></div>
 </div>
@@ -123,9 +123,9 @@ atomic transactions, and high-speed binary thumbnail caching (`BlobCache`).","ur
 <div class="sig-sm"><span class="kind-pill kind-mth">METHOD</span> <span class="kw">def</span> <strong>auto_migrate</strong>(<span class="args">models: list, allow_destructive: bool = false, dry_run: bool = false</span>)</div>
 <div class="kdoc-summary"><p>Automatically creates missing tables, adds new columns/indexes, and records migration history safely.</p></div>
 <div class="kdoc-sec"><h4>Parameters</h4><div class="table-wrap"><table class="param-table"><thead><tr><th>Parameter</th><th>Description</th></tr></thead><tbody>
-<tr><td><code>models</code></td><td>List of `ModelSpec` definitions.</td></tr>
-<tr><td><code>allow_destructive</code></td><td>Set `true` to permit column/table drops (default `false`).</td></tr>
-<tr><td><code>dry_run</code></td><td>Preview SQL without mutating the database (default `false`).</td></tr>
+<tr><td><code>models</code></td><td>List of <code>ModelSpec</code> definitions.</td></tr>
+<tr><td><code>allow_destructive</code></td><td>Set <code>true</code> to permit column/table drops (default <code>false</code>).</td></tr>
+<tr><td><code>dry_run</code></td><td>Preview SQL without mutating the database (default <code>false</code>).</td></tr>
 </tbody></table></div></div>
 <div class="kdoc-ret"><span class="ret-lbl">Returns</span> <span>Migration summary dictionary.</span></div>
 </div>
@@ -149,38 +149,38 @@ atomic transactions, and high-speed binary thumbnail caching (`BlobCache`).","ur
 <div class="sig"><span class="kind-pill kind-fn">FUNCTION</span> <span class="kw">def</span> <strong>BoolField</strong>(<span class="args">nullable: bool = false, index: bool = false, default = false</span>)</div>
 <div class="kdoc-summary"><p>Defines a boolean column stored compactly as SQLite <code>INTEGER</code> (<code>0</code>/<code>1</code>).</p></div>
 <div class="kdoc-sec"><h4>Parameters</h4><div class="table-wrap"><table class="param-table"><thead><tr><th>Parameter</th><th>Description</th></tr></thead><tbody>
-<tr><td><code>nullable</code></td><td>Allow `NULL` values.</td></tr>
+<tr><td><code>nullable</code></td><td>Allow <code>NULL</code> values.</td></tr>
 <tr><td><code>index</code></td><td>Create a secondary index for fast boolean filters.</td></tr>
-<tr><td><code>default</code></td><td>Default boolean value (`false`).</td></tr>
+<tr><td><code>default</code></td><td>Default boolean value (<code>false</code>).</td></tr>
 </tbody></table></div></div>
-<div class="kdoc-ret"><span class="ret-lbl">Returns</span> <span>Configured `Field` specification.</span></div>
+<div class="kdoc-ret"><span class="ret-lbl">Returns</span> <span>Configured <code>Field</code> specification.</span></div>
 </section>
 <section class="api-card" id="fn-BlobField">
 <div class="sig"><span class="kind-pill kind-fn">FUNCTION</span> <span class="kw">def</span> <strong>BlobField</strong>(<span class="args">nullable: bool = true</span>)</div>
 <div class="kdoc-summary"><p>Defines a binary <code>BLOB</code> column for raw bytes, thumbnails, or packed <code>f32</code> tensors.</p></div>
 <div class="kdoc-sec"><h4>Parameters</h4><div class="table-wrap"><table class="param-table"><thead><tr><th>Parameter</th><th>Description</th></tr></thead><tbody>
-<tr><td><code>nullable</code></td><td>Allow `NULL` values (default `true`).</td></tr>
+<tr><td><code>nullable</code></td><td>Allow <code>NULL</code> values (default <code>true</code>).</td></tr>
 </tbody></table></div></div>
-<div class="kdoc-ret"><span class="ret-lbl">Returns</span> <span>Configured `Field` specification.</span></div>
+<div class="kdoc-ret"><span class="ret-lbl">Returns</span> <span>Configured <code>Field</code> specification.</span></div>
 </section>
 <section class="api-card" id="fn-JsonField">
 <div class="sig"><span class="kind-pill kind-fn">FUNCTION</span> <span class="kw">def</span> <strong>JsonField</strong>(<span class="args">nullable: bool = false, default = none</span>)</div>
 <div class="kdoc-summary"><p>Defines a structured JSON column automatically serialized/deserialized as Kirana dicts/lists.</p></div>
 <div class="kdoc-sec"><h4>Parameters</h4><div class="table-wrap"><table class="param-table"><thead><tr><th>Parameter</th><th>Description</th></tr></thead><tbody>
-<tr><td><code>nullable</code></td><td>Allow `NULL` values.</td></tr>
+<tr><td><code>nullable</code></td><td>Allow <code>NULL</code> values.</td></tr>
 <tr><td><code>default</code></td><td>Optional default JSON value.</td></tr>
 </tbody></table></div></div>
-<div class="kdoc-ret"><span class="ret-lbl">Returns</span> <span>Configured `Field` specification.</span></div>
+<div class="kdoc-ret"><span class="ret-lbl">Returns</span> <span>Configured <code>Field</code> specification.</span></div>
 </section>
 <section class="api-card" id="fn-DateTimeField">
 <div class="sig"><span class="kind-pill kind-fn">FUNCTION</span> <span class="kw">def</span> <strong>DateTimeField</strong>(<span class="args">nullable: bool = false, index: bool = false, default = 0</span>)</div>
 <div class="kdoc-summary"><p>Defines a Unix-millisecond timestamp column stored as <code>INTEGER</code>.</p></div>
 <div class="kdoc-sec"><h4>Parameters</h4><div class="table-wrap"><table class="param-table"><thead><tr><th>Parameter</th><th>Description</th></tr></thead><tbody>
-<tr><td><code>nullable</code></td><td>Allow `NULL` values.</td></tr>
+<tr><td><code>nullable</code></td><td>Allow <code>NULL</code> values.</td></tr>
 <tr><td><code>index</code></td><td>Create a secondary index for chronological sorting.</td></tr>
-<tr><td><code>default</code></td><td>Default timestamp (`0`).</td></tr>
+<tr><td><code>default</code></td><td>Default timestamp (<code>0</code>).</td></tr>
 </tbody></table></div></div>
-<div class="kdoc-ret"><span class="ret-lbl">Returns</span> <span>Configured `Field` specification.</span></div>
+<div class="kdoc-ret"><span class="ret-lbl">Returns</span> <span>Configured <code>Field</code> specification.</span></div>
 </section>
 <section class="api-card" id="fn-define_model">
 <div class="sig"><span class="kind-pill kind-fn">FUNCTION</span> <span class="kw">def</span> <strong>define_model</strong>(<span class="args">table: str, fields: dict, composite_indexes: list = none</span>)</div>
@@ -190,27 +190,27 @@ atomic transactions, and high-speed binary thumbnail caching (`BlobCache`).","ur
 <tr><td><code>fields</code></td><td>Dictionary mapping column names to Field instances.</td></tr>
 <tr><td><code>composite_indexes</code></td><td>Optional list of multi-column index definitions.</td></tr>
 </tbody></table></div></div>
-<div class="kdoc-ret"><span class="ret-lbl">Returns</span> <span>`ModelSpec` descriptor.</span></div>
+<div class="kdoc-ret"><span class="ret-lbl">Returns</span> <span><code>ModelSpec</code> descriptor.</span></div>
 </section>
 <section class="api-card" id="fn-open_blob_cache">
 <div class="sig"><span class="kind-pill kind-fn">FUNCTION</span> <span class="kw">def</span> <strong>open_blob_cache</strong>(<span class="args">path: str, max_mb: int = 512, lib_path: str = &quot;&quot;</span>)</div>
 <div class="kdoc-summary"><p>Opens a persistent SQLite WAL LRU <code>BlobCache</code> for thumbnails, decoded previews, and embeddings.</p></div>
 <div class="kdoc-sec"><h4>Parameters</h4><div class="table-wrap"><table class="param-table"><thead><tr><th>Parameter</th><th>Description</th></tr></thead><tbody>
-<tr><td><code>path</code></td><td>Path to the cache `.db` file.</td></tr>
-<tr><td><code>max_mb</code></td><td>Maximum on-disk LRU budget in megabytes (default `512`).</td></tr>
+<tr><td><code>path</code></td><td>Path to the cache <code>.db</code> file.</td></tr>
+<tr><td><code>max_mb</code></td><td>Maximum on-disk LRU budget in megabytes (default <code>512</code>).</td></tr>
 <tr><td><code>lib_path</code></td><td>Optional explicit native library path.</td></tr>
 </tbody></table></div></div>
-<div class="kdoc-ret"><span class="ret-lbl">Returns</span> <span>Ready-to-use `BlobCache` instance.</span></div>
+<div class="kdoc-ret"><span class="ret-lbl">Returns</span> <span>Ready-to-use <code>BlobCache</code> instance.</span></div>
 </section>
 <section class="api-card" id="fn-open_db">
 <div class="sig"><span class="kind-pill kind-fn">FUNCTION</span> <span class="kw">def</span> <strong>open_db</strong>(<span class="args">path: str, readers: int = 4, lib_path: str = &quot;&quot;</span>)</div>
 <div class="kdoc-summary"><p>Opens a WAL-mode <code>Database</code> connection pool asynchronously.</p></div>
 <div class="kdoc-sec"><h4>Parameters</h4><div class="table-wrap"><table class="param-table"><thead><tr><th>Parameter</th><th>Description</th></tr></thead><tbody>
-<tr><td><code>path</code></td><td>Path to the SQLite database file (or `&quot;:memory:&quot;`).</td></tr>
-<tr><td><code>readers</code></td><td>Number of concurrent WAL read connections (default `4`).</td></tr>
+<tr><td><code>path</code></td><td>Path to the SQLite database file (or <code>&quot;:memory:&quot;</code>).</td></tr>
+<tr><td><code>readers</code></td><td>Number of concurrent WAL read connections (default <code>4</code>).</td></tr>
 <tr><td><code>lib_path</code></td><td>Optional explicit native library path.</td></tr>
 </tbody></table></div></div>
-<div class="kdoc-ret"><span class="ret-lbl">Returns</span> <span>Async task resolving to a `Database` instance.</span></div>
+<div class="kdoc-ret"><span class="ret-lbl">Returns</span> <span>Async task resolving to a <code>Database</code> instance.</span></div>
 <div class="kdoc-sec"><h4>Example</h4><div class="code-wrap"><span class="code-lang">kirana</span><button class="copy-btn" onclick="copyCode(this)">Copy</button><pre><code class="language-kirana">db = await open_db(&quot;studio.db&quot;)
 await db.auto_migrate([Photo])</code></pre></div></div>
 </section><div class="pager"><a class="pager-card" href="../../api/kiranadb-driver/"><small>&larr; Previous</small><strong>kiranadb.driver</strong></a><div></div></div><footer>Built with <a href="https://rvanveshana.github.io/kiranadoc/" target="_blank" rel="noopener">KiranaDoc</a> &middot; Author: <strong>Ravikirana Byadarahalli</strong> &middot; Sponsored by <a href="https://rvanveshana.com" target="_blank" rel="noopener"><strong>RV Anveshana</strong></a> &middot; <a href="https://github.com/rvanveshana/kiranadb/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener">Contribute (Code, Fixes &amp; Docs)</a> &middot; Version latest</footer></main><nav class="toc" aria-label="On this page"><h3>On This Page</h3>
