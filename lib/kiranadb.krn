@@ -1,9 +1,9 @@
 # kirana: language=en
-## kiranadb — Pure-Async Django-Style ORM, Auto-Migration Engine & SQLite BlobCache.
+## kiranadb — Pure-Async Django-Style SQLite ORM, Auto-Migration Engine & Zero-Copy BlobCache.
 ##
-## Provides typed model fields (`IntField`, `TextField`, `FloatField`, `BoolField`,
-## `JsonField`, `ForeignKey`), WAL-mode concurrent reader pools, zero-downtime
-## `auto_migrate()`, and high-speed binary thumbnail caching (`BlobCache`).
+## Provides typed model fields (`IntField`, `TextField`, `FloatField`, `BoolField`, `JsonField`,
+## `ForeignKey`), WAL-mode concurrent reader pools, automatic schema migrations (`auto_migrate`),
+## atomic transactions, and high-speed binary thumbnail caching (`BlobCache`).
 
 from kiranadb.driver import SqliteDriver, open_driver, open_driver_sync
 from kiranadb.fields import (
@@ -16,81 +16,179 @@ from kiranadb.queryset import QuerySet
 from kiranadb.migrator import plan_migrations as _plan_migrations, auto_migrate as _auto_migrate, migration_history as _migration_history
 from kiranadb.blob_cache import BlobCache, open_blob_cache as _open_blob_cache
 
+## Defines an `INTEGER` column on a KiranaDB model schema.
+## @param primary_key: Mark column as the table primary key.
+## @param auto_increment: Enable SQLite `AUTOINCREMENT` on primary key.
+## @param nullable: Allow `NULL` values.
+## @param unique: Enforce a `UNIQUE` index constraint.
+## @param index: Create a secondary B-tree index automatically.
+## @param default: Optional default integer value.
+## @returns Configured `Field` specification.
 def IntField(primary_key: bool = false, auto_increment: bool = false,
              nullable: bool = false, unique: bool = false, index: bool = false,
              default = none):
     return _IntField(primary_key, auto_increment, nullable, unique, index, default)
 
+## Defines a 64-bit `REAL` floating-point column.
+## @param nullable: Allow `NULL` values.
+## @param unique: Enforce uniqueness.
+## @param index: Create a secondary index for range/sort queries.
+## @param default: Optional default float value.
+## @returns Configured `Field` specification.
 def FloatField(nullable: bool = false, unique: bool = false, index: bool = false,
                default = none):
     return _FloatField(nullable, unique, index, default)
 
+## Defines a UTF-8 `TEXT` column.
+## @param primary_key: Mark column as primary key (e.g., UUID or file path key).
+## @param nullable: Allow `NULL` values.
+## @param unique: Enforce uniqueness.
+## @param index: Create a secondary index.
+## @param default: Optional default string value.
+## @returns Configured `Field` specification.
 def TextField(primary_key: bool = false, nullable: bool = false, unique: bool = false,
               index: bool = false, default = none):
     return _TextField(primary_key, nullable, unique, index, default)
 
+## Defines a boolean column stored compactly as SQLite `INTEGER` (`0`/`1`).
+## @param nullable: Allow `NULL` values.
+## @param index: Create a secondary index for fast boolean filters.
+## @param default: Default boolean value (`false`).
+## @returns Configured `Field` specification.
 def BoolField(nullable: bool = false, index: bool = false, default = false):
     return _BoolField(nullable, index, default)
 
+## Defines a binary `BLOB` column for raw bytes, thumbnails, or packed `f32` tensors.
+## @param nullable: Allow `NULL` values (default `true`).
+## @returns Configured `Field` specification.
 def BlobField(nullable: bool = true):
     return _BlobField(nullable)
 
+## Defines a structured JSON column automatically serialized/deserialized as Kirana dicts/lists.
+## @param nullable: Allow `NULL` values.
+## @param default: Optional default JSON value.
+## @returns Configured `Field` specification.
 def JsonField(nullable: bool = false, default = none):
     return _JsonField(nullable, default)
 
+## Defines a Unix-millisecond timestamp column stored as `INTEGER`.
+## @param nullable: Allow `NULL` values.
+## @param index: Create a secondary index for chronological sorting.
+## @param default: Default timestamp (`0`).
+## @returns Configured `Field` specification.
 def DateTimeField(nullable: bool = false, index: bool = false, default = 0):
     return _DateTimeField(nullable, index, default)
 
+## Defines a relational foreign key referencing another table's column.
+## @param ref_table: Target table name.
+## @param ref_col: Target column name (default `"id"`).
+## @param kind: Column type (`"text"` or `"int"`).
+## @param nullable: Allow `NULL` values.
+## @param index: Automatically create an index on the foreign key column.
+## @param on_delete: Referential action (`"SET NULL"`, `"CASCADE"`, `"RESTRICT"`).
+## @returns Configured `Field` specification.
 def ForeignKey(ref_table: str, ref_col: str = "id", kind: str = "text",
                nullable: bool = true, index: bool = true, on_delete: str = "SET NULL"):
     return _ForeignKey(ref_table, ref_col, kind, nullable, index, on_delete)
 
+## Registers a typed ORM model specification used by `db.objects(Model)` and `db.auto_migrate()`.
+## @param table: SQLite table name.
+## @param fields: Dictionary mapping column names to Field instances.
+## @param composite_indexes: Optional list of multi-column index definitions.
+## @returns `ModelSpec` descriptor.
 def define_model(table: str, fields: dict, composite_indexes: list = none):
     return _define_model(table, fields, composite_indexes)
 
+## Opens a persistent SQLite WAL LRU `BlobCache` for thumbnails, decoded previews, and embeddings.
+## @param path: Path to the cache `.db` file.
+## @param max_mb: Maximum on-disk LRU budget in megabytes (default `512`).
+## @param lib_path: Optional explicit native library path.
+## @returns Ready-to-use `BlobCache` instance.
 def open_blob_cache(path: str, max_mb: int = 512, lib_path: str = ""):
     return _open_blob_cache(path, max_mb, lib_path)
 
+## High-level async SQLite database handle exposing ORM `QuerySet`s, raw SQL, transactions, and auto-migrations.
 class Database:
+    ## Wraps a connected `SqliteDriver` (prefer calling `await open_db(path)`).
+    ## @param driver: Underlying WAL-mode `SqliteDriver`.
     def __init__(driver: SqliteDriver):
         self.driver = driver
 
+    ## Returns the bundled SQLite + KiranaDB version string.
+    ## @returns Version string.
     def version() -> str:
         return self.driver.version()
 
+    ## Returns a chainable Django-style `QuerySet` bound to `spec` for filtering, sorting, and updates.
+    ## @param spec: `ModelSpec` created with `define_model(...)`.
+    ## @returns Chainable `QuerySet`.
     def objects(spec: ModelSpec) -> QuerySet:
         return QuerySet(self, spec)
 
+    ## Executes one or more DDL/SQL statements asynchronously without returning rows.
+    ## @param sql: SQL statement string.
+    ## @returns Async task handle.
     def exec(sql: str):
         return self.driver.exec(sql)
 
+    ## Executes a parameterized `SELECT` query asynchronously and returns all matching row dicts.
+    ## @param sql: Parameterized SQL query using `?` placeholders.
+    ## @param params: Optional list of bound parameter values.
+    ## @returns Async task yielding a `list[dict]`.
     def query(sql: str, params = none):
         return self.driver.query(sql, params)
 
+    ## Executes a parameterized `SELECT` query and returns the first row dict, or `none`.
+    ## @param sql: Parameterized SQL query.
+    ## @param params: Optional bound parameters.
+    ## @returns Async task yielding `dict | none`.
     def fetch_one(sql: str, params = none):
         return self.driver.fetch_one(sql, params)
 
+    ## Executes a single parameterized `INSERT`, `UPDATE`, or `DELETE` statement asynchronously.
+    ## @param sql: Parameterized SQL write statement.
+    ## @param params: Optional bound parameters.
+    ## @returns Async task yielding affected row count / last insert ID.
     def execute(sql: str, params = none):
         return self.driver.execute(sql, params)
 
+    ## Executes a parameterized write statement in a single batched transaction across `param_rows`.
+    ## @param sql: Parameterized SQL statement.
+    ## @param param_rows: List of parameter lists.
+    ## @returns Async task yielding total rows affected.
     def execute_many(sql: str, param_rows: list):
         return self.driver.execute_many(sql, param_rows)
 
+    ## Runs `fn(db)` inside an atomic `BEGIN IMMEDIATE` / `COMMIT` transaction, rolling back automatically on error.
+    ## @param fn: Callback receiving `db`.
+    ## @returns Async task yielding the callback's return value.
     def atomic(fn):
         return async _atomic_sync(self, fn)
 
+    ## Computes the SQL migration steps required to bring the live database in sync with `models` without applying them.
+    ## @param models: List of `ModelSpec` definitions.
+    ## @returns Planned list of migration SQL statements.
     def plan_migrations(models: list):
         return _plan_migrations(self, models)
 
+    ## Automatically creates missing tables, adds new columns/indexes, and records migration history safely.
+    ## @param models: List of `ModelSpec` definitions.
+    ## @param allow_destructive: Set `true` to permit column/table drops (default `false`).
+    ## @param dry_run: Preview SQL without mutating the database (default `false`).
+    ## @returns Migration summary dictionary.
     def auto_migrate(models: list, allow_destructive: bool = false, dry_run: bool = false):
         return _auto_migrate(self, models, allow_destructive, dry_run)
 
+    ## Returns previously applied migration records stored in `_kiranadb_migrations`.
+    ## @returns List of migration history entries.
     def migration_history():
         return _migration_history(self)
 
+    ## Forces a SQLite WAL checkpoint (`TRUNCATE`) to flush write-ahead log pages into the main database file.
     def checkpoint():
         return self.driver.checkpoint()
 
+    ## Deterministically closes all reader/writer connections in the SQLite pool.
     def close():
         return self.driver.close()
 
@@ -111,5 +209,15 @@ def _open_db_sync(path: str, readers: int, lib_path: str) -> Database:
     drv = open_driver_sync(path, readers, lib_path)
     return Database(drv)
 
+## Opens a WAL-mode `Database` connection pool asynchronously.
+## @param path: Path to the SQLite database file (or `":memory:"`).
+## @param readers: Number of concurrent WAL read connections (default `4`).
+## @param lib_path: Optional explicit native library path.
+## @returns Async task resolving to a `Database` instance.
+## @example
+## ```kirana
+## db = await open_db("studio.db")
+## await db.auto_migrate([Photo])
+## ```
 def open_db(path: str, readers: int = 4, lib_path: str = ""):
     return async _open_db_sync(path, readers, lib_path)
