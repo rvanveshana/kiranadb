@@ -6,6 +6,7 @@
 ## `kirana.ffi.open("kiranadb")` auto-discovery across Windows, Linux, and macOS.
 
 from kirana.ffi import open as ffi_open
+from kirana.path import env_get
 
 ## Locates and opens the native KiranaDB shared library via `kirana.ffi.open`.
 ## @param explicit_path: Optional explicit library path checked before `KIRANADB_LIB` and `kirana.ffi.open("kiranadb")`.
@@ -13,7 +14,7 @@ from kirana.ffi import open as ffi_open
 def load_native(explicit_path: str = "") -> int:
     if explicit_path != "":
         return ffi_open(explicit_path)
-    env_p = __kirana_env("KIRANADB_LIB")
+    env_p = env_get("KIRANADB_LIB")
     if env_p != none and str(env_p) != "":
         return ffi_open(str(env_p))
     try:
