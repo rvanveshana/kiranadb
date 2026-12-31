@@ -6,14 +6,17 @@
                      "v0.1"
                  ],
     "versionGranularity":  "minor",
-    "description":  "Pure-async Django-style SQLite ORM, auto-migrations \u0026 zero-copy BlobCache for KiranaLang.",
+    "description":  "Pure-async Django-style SQLite ORM, auto-migrations, and BlobCache for KiranaLang.",
+    "author":  "Ravikirana Byadarahalli",
+    "sponsorName":  "RV Anveshana",
+    "sponsorUrl":  "https://rvanveshana.com",
     "repoUrl":  "https://github.com/rvanveshana/kiranadb",
     "baseUrl":  "https://rvanveshana.github.io/kiranadb",
     "docsDir":  "docs",
+    "assetsDir":  "docs/assets",
     "sources":  [
                     "lib"
                 ],
     "outDir":  "site",
-    "accent":  "#0ea5e9",
-    "customFooterHtml":  "Built with KiranaDoc \u0026middot; Author: Ravikirana Byadarahalli \u0026middot; Sponsored by \u003ca href=\"https://rvanveshana.com\" target=\"_blank\" rel=\"noopener\"\u003eRV Anveshana\u003c/a\u003e"
+    "accent":  "#0ea5e9"
 }
