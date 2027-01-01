@@ -6,7 +6,7 @@
                      "v0.1"
                  ],
     "versionGranularity":  "minor",
-    "description":  "Pure-async Django-style SQLite ORM, auto-migrations, and BlobCache for KiranaLang.",
+    "description":  "Pure-async declarative SQLite ORM, auto-migrations, and BlobCache for KiranaLang.",
     "author":  "Ravikirana Byadarahalli",
     "sponsorName":  "RV Anveshana",
     "sponsorUrl":  "https://rvanveshana.com",

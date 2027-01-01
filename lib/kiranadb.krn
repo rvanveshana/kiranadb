@@ -1,10 +1,10 @@
 # kirana: language=en
-## kiranadb — Pure-Async Django-Style SQLite ORM, Auto-Migration Engine & Zero-Copy BlobCache.
+## kiranadb — Pure-async declarative SQLite ORM, auto-migration engine, and zero-copy BlobCache.
 ##
-## Provides typed model fields (`IntField`, `FloatField`, `TextField`, `BoolField`, `BlobField`,
-## `JsonField`, `DateTimeField`, `ForeignKey`), WAL-mode concurrent reader pools, automatic
-## schema migrations (`auto_migrate`), thread-isolated atomic transactions, and high-speed
-## binary thumbnail caching (`BlobCache`).
+## Top-level entry point re-exporting all eight typed model fields (`IntField`, `FloatField`,
+## `TextField`, `BoolField`, `BlobField`, `JsonField`, `DateTimeField`, `ForeignKey`),
+## `define_model`, `open_db`, `open_blob_cache`, and the `Database` handle wrapping KiranaDB's
+## 1-writer / N-reader SQLite 3.55.0 WAL pool.
 
 from kiranadb.driver import SqliteDriver, open_driver_sync
 from kiranadb.fields import (
@@ -18,175 +18,504 @@ from kiranadb.migrator import plan_migrations as _plan_migrations, auto_migrate 
 from kiranadb.blob_cache import BlobCache, open_blob_cache as _open_blob_cache  # kiranalint: ignore E005
 
 ## Defines an `INTEGER` column on a KiranaDB model schema.
-## @param primary_key: Mark column as the table primary key.
-## @param auto_increment: Enable SQLite `AUTOINCREMENT` on primary key.
-## @param nullable: Allow `NULL` values.
-## @param unique: Enforce a `UNIQUE` index constraint.
-## @param index: Create a secondary B-tree index automatically.
-## @param default: Optional default integer value.
-## @returns Configured `Field` specification.
+##
+## Omitting an `INTEGER PRIMARY KEY` on insert lets SQLite assign a rowid automatically even
+## when `auto_increment` is `false`; both `QuerySet.create()` and `Record.save()` populate
+## `rec.pk()` from `last_rowid`.
+##
+## @param primary_key: Mark column as the table primary key (default `false`).
+## @param auto_increment: Enable SQLite `AUTOINCREMENT` on the primary key (default `false`).
+## @param nullable: Allow `NULL` values (default `false`).
+## @param unique: Enforce a `UNIQUE` constraint (default `false`).
+## @param index: Create a secondary B-tree index automatically (default `false`).
+## @param default: Optional default integer value (default `none`).
+## @returns Configured `Field` specification of kind `"int"`.
+## @see kiranadb.fields.IntField, define_model
+## @example Primary key and indexed status counter
+## ```kirana
+## from kiranadb import define_model, IntField, TextField
+##
+## Task = define_model("tasks", {
+##     "id": IntField(primary_key=true),
+##     "priority": IntField(default=5, index=true),
+##     "title": TextField()
+## })
+## ```
+## @example Nullable parent reference with a secondary index
+## ```kirana
+## parent_id = IntField(nullable=true, index=true)
+## ```
 def IntField(primary_key: bool = false, auto_increment: bool = false, nullable: bool = false, unique: bool = false, index: bool = false, default = none):  # kiranalint: ignore W005
     return _IntField(primary_key, auto_increment, nullable, unique, index, default)
 
-## Defines a 64-bit `REAL` floating-point column.
-## @param nullable: Allow `NULL` values.
-## @param unique: Enforce uniqueness.
-## @param index: Create a secondary index for range/sort queries.
-## @param default: Optional default float value.
-## @returns Configured `Field` specification.
+## Defines a 64-bit `REAL` floating-point column on a KiranaDB model schema.
+##
+## @param nullable: Allow `NULL` values (default `false`).
+## @param unique: Enforce uniqueness (default `false`).
+## @param index: Create a secondary index for range or sort queries (default `false`).
+## @param default: Optional default float value (default `none`).
+## @returns Configured `Field` specification of kind `"float"`.
+## @see kiranadb.fields.FloatField
+## @example Indexed sharpness score and nullable humidity column
+## ```kirana
+## from kiranadb import FloatField
+##
+## sharpness = FloatField(default=0.0, index=true)
+## humidity = FloatField(nullable=true)
+## ```
 def FloatField(nullable: bool = false, unique: bool = false, index: bool = false, default = none):  # kiranalint: ignore W005
     return _FloatField(nullable, unique, index, default)
 
-## Defines a UTF-8 `TEXT` column.
-## @param primary_key: Mark column as primary key (e.g., UUID or file path key).
-## @param nullable: Allow `NULL` values.
-## @param unique: Enforce uniqueness.
-## @param index: Create a secondary index.
-## @param default: Optional default string value.
-## @returns Configured `Field` specification.
+## Defines a UTF-8 `TEXT` column on a KiranaDB model schema.
+##
+## Supports string primary keys (UUIDs, ULIDs, canonical file paths), uniqueness constraints,
+## secondary indexes, and single-quote-escaped SQL defaults.
+##
+## @param primary_key: Mark column as primary key (default `false`).
+## @param nullable: Allow `NULL` values (default `false`).
+## @param unique: Enforce uniqueness (default `false`).
+## @param index: Create a secondary index (default `false`).
+## @param default: Optional default string value (default `none`).
+## @returns Configured `Field` specification of kind `"text"`.
+## @see kiranadb.fields.TextField
+## @example String primary key, unique path, and defaulted status
+## ```kirana
+## from kiranadb import TextField
+##
+## id_f = TextField(primary_key=true)
+## path_f = TextField(unique=true, index=true)
+## state_f = TextField(default="draft")
+## ```
 def TextField(primary_key: bool = false, nullable: bool = false, unique: bool = false, index: bool = false, default = none):  # kiranalint: ignore W005
     return _TextField(primary_key, nullable, unique, index, default)
 
 ## Defines a boolean column stored compactly as SQLite `INTEGER` (`0`/`1`).
-## @param nullable: Allow `NULL` values.
-## @param index: Create a secondary index for fast boolean filters.
-## @param default: Default boolean value (`false`).
-## @returns Configured `Field` specification.
+##
+## Values convert automatically between Kirana `bool` and SQLite integer storage on both reads
+## and writes.
+##
+## @param nullable: Allow `NULL` values (default `false`).
+## @param index: Create a secondary index for fast boolean filters (default `false`).
+## @param default: Default boolean value (default `false`).
+## @returns Configured `Field` specification of kind `"bool"`.
+## @see kiranadb.fields.BoolField
+## @example Indexed boolean flag defaulting to false
+## ```kirana
+## from kiranadb import BoolField
+##
+## starred = BoolField(default=false, index=true)
+## ```
 def BoolField(nullable: bool = false, index: bool = false, default = false):  # kiranalint: ignore W005
     return _BoolField(nullable, index, default)
 
-## Defines a binary `BLOB` column for raw bytes, thumbnails, or packed `f32` tensors.
+## Defines a binary `BLOB` column for raw `kirana.buffers` bytes, digests, or packed tensors.
+##
+## Prefer `BlobCache` for large or evictable thumbnails and previews so relational table scans
+## remain compact.
+##
 ## @param nullable: Allow `NULL` values (default `true`).
-## @returns Configured `Field` specification.
+## @returns Configured `Field` specification of kind `"blob"`.
+## @see kiranadb.fields.BlobField, open_blob_cache
+## @example Storing compact binary vectors or thumbnails inline
+## ```kirana
+## from kiranadb import BlobField
+##
+## embedding = BlobField(nullable=true)
+## ```
 def BlobField(nullable: bool = true):  # kiranalint: ignore W005
     return _BlobField(nullable)
 
 ## Defines a structured JSON column automatically serialized/deserialized as Kirana dicts/lists.
-## @param nullable: Allow `NULL` values.
-## @param default: Optional default JSON value.
-## @returns Configured `Field` specification.
+##
+## When `default` is `none` and `nullable` is `false`, defaults to `{}`. Stored values can
+## also be queried with SQLite's built-in JSON1 functions (`json_extract`, `json_each`).
+##
+## @param nullable: Allow `NULL` values (default `false`).
+## @param default: Optional default JSON `dict` or `list` (default `none`).
+## @returns Configured `Field` specification of kind `"json"`.
+## @see kiranadb.fields.JsonField
+## @example Non-null edit recipe dictionary and tag array columns
+## ```kirana
+## from kiranadb import JsonField
+##
+## edits = JsonField(default={"exposure": 0.0})
+## tags = JsonField(default=[])
+## ```
 def JsonField(nullable: bool = false, default = none):  # kiranalint: ignore W005
     return _JsonField(nullable, default)
 
-## Defines a Unix-millisecond timestamp column stored as `INTEGER`.
-## @param nullable: Allow `NULL` values.
-## @param index: Create a secondary index for chronological sorting.
-## @param default: Default timestamp (`0`).
-## @returns Configured `Field` specification.
+## Defines a Unix-millisecond timestamp column stored as SQLite `INTEGER`.
+##
+## Matches `kirana.time.now_ms()` for fast indexed range filtering and chronological sorting.
+##
+## @param nullable: Allow `NULL` values (default `false`).
+## @param index: Create a secondary index for chronological sorting (default `false`).
+## @param default: Default Unix-millisecond integer timestamp (default `0`).
+## @returns Configured `Field` specification of kind `"datetime"`.
+## @see kiranadb.fields.DateTimeField
+## @example Indexed creation timestamp column
+## ```kirana
+## from kiranadb import DateTimeField
+##
+## created_at = DateTimeField(index=true, default=0)
+## ```
 def DateTimeField(nullable: bool = false, index: bool = false, default = 0):  # kiranalint: ignore W005
     return _DateTimeField(nullable, index, default)
 
 ## Defines a relational foreign key referencing another table's column.
-## @param ref_table: Target table name.
-## @param ref_col: Target column name (default `"id"`).
-## @param kind: Column type (`"text"` or `"int"`).
-## @param nullable: Allow `NULL` values.
-## @param index: Automatically create an index on the foreign key column.
-## @param on_delete: Referential action (`"NO ACTION"`, `"RESTRICT"`, `"SET NULL"`, `"SET DEFAULT"`, `"CASCADE"`).
-## @returns Configured `Field` specification.
+##
+## Enforced by `PRAGMA foreign_keys=ON;` on every writer connection. `on_delete` is checked
+## against SQLite's five legal referential actions to block SQL injection at model definition
+## time.
+##
+## @param ref_table: Target referenced table name.
+## @param ref_col: Target referenced column name (default `"id"`).
+## @param kind: Logical column type matching the parent PK (`"text"` or `"int"`, default `"text"`).
+## @param nullable: Allow `NULL` values (default `true`).
+## @param index: Automatically create a secondary index on the FK column (default `true`).
+## @param on_delete: Referential action: `"NO ACTION"`, `"RESTRICT"`, `"SET NULL"`,
+##   `"SET DEFAULT"`, or `"CASCADE"` (default `"SET NULL"`).
+## @returns Configured `Field` specification with foreign key metadata.
+## @raises str: When `on_delete` is not one of the five allowlisted SQLite actions.
+## @see kiranadb.fields.ForeignKey
+## @example Cascading integer foreign key and nullable SET NULL foreign key
+## ```kirana
+## from kiranadb import ForeignKey
+##
+## project_id = ForeignKey("projects", kind="int", nullable=false, on_delete="CASCADE")
+## album_id = ForeignKey("albums", kind="text", nullable=true, on_delete="SET NULL")
+## ```
 def ForeignKey(ref_table: str, ref_col: str = "id", kind: str = "text", nullable: bool = true, index: bool = true, on_delete: str = "SET NULL"):  # kiranalint: ignore W005
     return _ForeignKey(ref_table, ref_col, kind, nullable, index, on_delete)
 
-## Registers a typed ORM model specification used by `db.objects(Model)` and `db.auto_migrate()`.
+## Registers a typed ORM `ModelSpec` used by `db.objects(Model)` and `db.auto_migrate()`.
+##
 ## @param table: SQLite table name.
 ## @param fields: Dictionary mapping column names to `Field` instances.
-## @param composite_indexes: Optional list of multi-column index definitions.
+## @param composite_indexes: Optional list of multi-column index column lists (default `none`).
 ## @returns `ModelSpec` descriptor.
+## @see kiranadb.model.ModelSpec, Database.objects, Database.auto_migrate
+## @example Defining a model with single-column and composite indexes
+## ```kirana
+## from kiranadb import define_model, TextField, IntField, FloatField
+##
+## Photo = define_model(
+##     "photos",
+##     {
+##         "id": TextField(primary_key=true),
+##         "status": IntField(default=0),
+##         "sharpness": FloatField(default=0.0)
+##     },
+##     composite_indexes=[["status", "sharpness"]]
+## )
+## ```
 def define_model(table: str, fields: dict, composite_indexes: list = none):
     return _define_model(table, fields, composite_indexes)
 
-## Asynchronously opens a persistent SQLite WAL LRU `BlobCache` for thumbnails, decoded previews, and embeddings.
+## Asynchronously opens a persistent SQLite WAL LRU `BlobCache` for binary buffers.
+##
+## Uses 8 KB pages configured before WAL initialization, 256 MiB memory-mapped reads,
+## restart-safe monotonic LRU ticks, and automatic transactional eviction when exceeding
+## `max_mb`.
+##
 ## @param path: Path to the cache `.db` file (or `":memory:"`).
 ## @param max_mb: Maximum on-disk LRU budget in megabytes (default `512`).
-## @param lib_path: Optional explicit native library path.
+## @param lib_path: Optional explicit native shared-library path (default `""`).
 ## @returns Async task resolving to an open `BlobCache` instance.
+## @raises str: When the native library or cache file cannot be opened.
+## @see kiranadb.blob_cache.BlobCache, open_db
+## @example Opening a 256 MiB thumbnail cache and closing it cleanly
+## ```kirana
+## from kiranadb import open_blob_cache
+##
+## cache = await open_blob_cache("thumbs.cache.db", max_mb=256)
+## try:
+##     print(await cache.stats())
+## finally:
+##     await cache.close()
+## ```
 def open_blob_cache(path: str, max_mb: int = 512, lib_path: str = ""):
     return _open_blob_cache(path, max_mb, lib_path)
 
-## High-level async SQLite database handle exposing ORM `QuerySet`s, raw SQL, transactions, and auto-migrations.
+## High-level async SQLite database handle exposing ORM `QuerySet`s, raw SQL, transactions,
+## and declarative auto-migrations.
+##
+## Prefer opening via `await open_db(path, readers=4)` and wrapping usage in
+## `try ... finally: await db.close()`.
+##
+## @see open_db, kiranadb.queryset.QuerySet, kiranadb.driver.SqliteDriver
+## @example Full lifecycle: open, migrate, query, and close
+## ```kirana
+## from kiranadb import open_db, define_model, TextField, IntField
+##
+## Note = define_model("notes", {"id": IntField(primary_key=true), "body": TextField()})
+## db = await open_db(":memory:", readers=1)
+## try:
+##     await db.auto_migrate([Note])
+##     await db.objects(Note).create({"body": "Hello KiranaDB"})
+##     print("Count:", await db.objects(Note).count())
+## finally:
+##     await db.close()
+## ```
 class Database:
     ## Wraps a connected `SqliteDriver` (prefer calling `await open_db(path)`).
-    ## @param driver: Underlying WAL-mode `SqliteDriver`.
+    ##
+    ## @param driver: Underlying WAL-mode `SqliteDriver` (or scoped transaction driver).
+    ## @example Wrapping a synchronously opened driver
+    ## ```kirana
+    ## from kiranadb import Database
+    ## from kiranadb.driver import open_driver_sync
+    ##
+    ## db = Database(open_driver_sync(":memory:", 1, ""))
+    ## await db.close()
+    ## ```
     def __init__(driver: SqliteDriver):
         self.driver = driver
 
-    ## Returns the bundled SQLite + KiranaDB version string.
-    ## @returns Version string.
+    ## Returns the bundled KiranaDB native version string.
+    ##
+    ## @returns Version string (for example `"0.1.0"`).
+    ## @raises str: When the database handle is closed.
+    ## @example Logging the active KiranaDB version at startup
+    ## ```kirana
+    ## print("KiranaDB:", db.version())
+    ## ```
     def version() -> str:
         return self.driver.version()
 
-    ## Returns a chainable Django-style `QuerySet` bound to `spec` for filtering, sorting, and updates.
+    ## Returns a chainable, immutable `QuerySet` bound to `spec` for CRUD and filtering.
+    ##
     ## @param spec: `ModelSpec` created with `define_model(...)`.
-    ## @returns Chainable `QuerySet`.
+    ## @returns New chainable `QuerySet` bound to this `Database` and `spec`.
+    ## @see define_model, kiranadb.queryset.QuerySet
+    ## @example Building and executing a filtered QuerySet
+    ## ```kirana
+    ## keepers = await db.objects(Photo).filter("status", "=", 1).order_by("-sharpness").all()
+    ## ```
     def objects(spec: ModelSpec) -> QuerySet:
         return QuerySet(self, spec)
 
-    ## Executes one or more DDL/SQL statements asynchronously without returning rows.
-    ## @param sql: SQL statement string.
-    ## @returns Async task resolving to the integer status code.
+    ## Executes one or more non-parameterized DDL or PRAGMA SQL statements asynchronously.
+    ##
+    ## Always routes to the writer connection.
+    ##
+    ## @param sql: Raw SQL statement string.
+    ## @returns Async task resolving to the integer status code (`0` on success).
+    ## @raises str: On closed handle or SQLite error.
+    ## @see Database.execute, Database.query
+    ## @example Creating a custom FTS5 full-text index
+    ## ```kirana
+    ## await db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS photos_fts USING fts5(id UNINDEXED, caption);")
+    ## ```
     def exec(sql: str):
         return self.driver.exec(sql)
 
     ## Executes a parameterized `SELECT` query asynchronously and returns all matching row dicts.
+    ##
+    ## Read-only queries auto-route to the WAL reader pool (verified via `sqlite3_stmt_readonly`)
+    ## unless executed through a `db.atomic()` transaction handle.
+    ##
     ## @param sql: Parameterized SQL query using `?` placeholders.
-    ## @param params: Optional list of bound parameter values.
+    ## @param params: Optional list of bound parameter values (default `none`).
     ## @returns Async task resolving to a `list[dict]`.
+    ## @raises str: On closed handle, prepare/bind error, or step error.
+    ## @see Database.fetch_one, Database.execute
+    ## @example Querying JSON1 fields with parameterized raw SQL
+    ## ```kirana
+    ## rows = await db.query(
+    ##     "SELECT photo_id FROM edit_recipes WHERE json_extract(adjustments, '$.iso') >= ?;",
+    ##     [1600]
+    ## )
+    ## ```
     def query(sql: str, params = none):
         return self.driver.query(sql, params)
 
     ## Executes a parameterized `SELECT` query and returns the first row dict, or `none`.
-    ## @param sql: Parameterized SQL query.
-    ## @param params: Optional bound parameters.
+    ##
+    ## @param sql: Parameterized SQL query using `?` placeholders.
+    ## @param params: Optional list of bound parameter values (default `none`).
     ## @returns Async task resolving to `dict | none`.
+    ## @raises str: On closed handle, prepare/bind error, or step error.
+    ## @see Database.query
+    ## @example Reading a single aggregate or PRAGMA result
+    ## ```kirana
+    ## row = await db.fetch_one("SELECT COUNT(*) AS n FROM photos WHERE status = ?;", [1])
+    ## print(row["n"])
+    ## ```
     def fetch_one(sql: str, params = none):
         return self.driver.fetch_one(sql, params)
 
-    ## Executes a single parameterized `INSERT`, `UPDATE`, or `DELETE` statement asynchronously.
-    ## @param sql: Parameterized SQL write statement.
-    ## @param params: Optional bound parameters.
+    ## Executes a single parameterized `INSERT`, `UPDATE`, `DELETE`, or writable CTE statement.
+    ##
+    ## Captures `"changes"` and `"last_rowid"` atomically before releasing the writer lock.
+    ##
+    ## @param sql: Parameterized SQL write statement using `?` placeholders.
+    ## @param params: Optional list of bound parameter values (default `none`).
     ## @returns Async task resolving to `{"changes": int, "last_rowid": int}`.
+    ## @raises str: On closed handle, prepare/bind error, or SQLite constraint violation.
+    ## @see Database.execute_many, Database.exec
+    ## @example Executing a parameterized UPDATE and checking affected rows
+    ## ```kirana
+    ## res = await db.execute('UPDATE "photos" SET "status" = ? WHERE "id" = ?;', [1, "p1"])
+    ## print("Updated:", res["changes"])
+    ## ```
     def execute(sql: str, params = none):
         return self.driver.execute(sql, params)
 
     ## Executes a parameterized write statement in a single batched transaction across `param_rows`.
+    ##
+    ## Prepares `sql` once inside a `TxHandle` transaction and rolls back the entire batch if
+    ## any row fails.
+    ##
     ## @param sql: Parameterized SQL statement.
-    ## @param param_rows: List of parameter lists.
-    ## @returns Async task resolving to total rows executed.
+    ## @param param_rows: List of positional parameter lists.
+    ## @returns Async task resolving to the integer number of parameter rows executed.
+    ## @raises str: On closed handle, prepare/bind error, or SQLite constraint violation.
+    ## @see Database.execute, kiranadb.queryset.QuerySet.bulk_create
+    ## @example Inserting multiple FTS5 index rows in a single batch
+    ## ```kirana
+    ## n = await db.execute_many(
+    ##     "INSERT INTO photos_fts(id, caption) VALUES (?, ?);",
+    ##     [["p1", "Mysore palace sunset"], ["p2", "Hampi stone chariot"]]
+    ## )
+    ## ```
     def execute_many(sql: str, param_rows: list):
         return self.driver.execute_many(sql, param_rows)
 
-    ## Runs `fn(db)` inside an exclusive `BEGIN IMMEDIATE` / `COMMIT` transaction with read-your-own-writes isolation.
-    ## @param fn: Callback receiving `db`.
-    ## @returns Async task resolving to the callback's return value (rolling back automatically on error).
+    ## Runs `fn(tx_db)` inside an exclusive `BEGIN IMMEDIATE` / `COMMIT` transaction.
+    ##
+    ## Acquires a tokenized native `TxHandle` (`kdb_tx_begin`), passes a transaction-scoped
+    ## `Database` (`tx_db`) into `fn`, commits on normal return, and rolls back automatically
+    ## if `fn` raises an exception. All reads on `tx_db` route to the writer for
+    ## read-your-own-writes isolation even on file-backed WAL pools with `readers > 0`, while
+    ## outer readers continue reading committed snapshots in parallel.
+    ##
+    ## @param fn: Synchronous callback receiving the transaction-scoped `Database` (`tx_db`).
+    ## @returns Async task resolving to the return value of `fn(tx_db)`.
+    ## @raises str: Re-raises any exception thrown by `fn(tx_db)` after rolling back and
+    ##   releasing the transaction handle.
+    ## @note Use synchronous driver methods (`tx_db.driver.execute_sync`, `tx_db.driver.query_sync`)
+    ##   inside `fn(tx_db)` because `fn` runs on the transaction worker thread.
+    ## @see kiranadb.driver.SqliteDriver.begin_tx_sync
+    ## @example Atomic balance transfer with read-your-own-writes verification
+    ## ```kirana
+    ## def transfer(tx_db):
+    ##     res = tx_db.driver.execute_sync(
+    ##         'UPDATE "accounts" SET "balance" = "balance" - ? WHERE "id" = ? AND "balance" >= ?;',
+    ##         [100, "alice", 100]
+    ##     )
+    ##     if res["changes"] == 0:
+    ##         raise "Insufficient funds"
+    ##     tx_db.driver.execute_sync(
+    ##         'UPDATE "accounts" SET "balance" = "balance" + ? WHERE "id" = ?;',
+    ##         [100, "bob"]
+    ##     )
+    ##     rows = tx_db.driver.query_sync('SELECT "balance" FROM "accounts" WHERE "id" = ?;', ["alice"])
+    ##     return rows[0]["balance"]
+    ##
+    ## remaining = await db.atomic(transfer)
+    ## ```
+    ## @example Automatic rollback when an error is raised inside the callback
+    ## ```kirana
+    ## def fail_tx(tx_db):
+    ##     tx_db.driver.execute_sync('INSERT INTO "items"("code") VALUES (?);', ["TEMP"])
+    ##     raise "abort"
+    ##
+    ## try:
+    ##     await db.atomic(fail_tx)
+    ## except err:
+    ##     print("Rolled back:", err)
+    ## ```
     def atomic(fn):
         return async _atomic_sync(self, fn)
 
-    ## Computes the SQL migration steps required to bring the live database in sync with `models` without applying them.
-    ## @param models: List of `ModelSpec` definitions.
-    ## @returns Async task resolving to a plan dictionary (`{"operations": list, "warnings": list}`).
+    ## Computes pending SQL migration operations for `models` without mutating user tables.
+    ##
+    ## @param models: List of `ModelSpec` definitions (parent models before child models).
+    ## @returns Async task resolving to `{"operations": list[dict], "warnings": list[str]}`.
+    ## @raises str: On closed handle or SQLite introspection failure.
+    ## @see Database.auto_migrate, Database.migration_history
+    ## @example Auditing schema drift before applying migrations
+    ## ```kirana
+    ## plan = await db.plan_migrations([Album, Photo])
+    ## print("Ops:", plan["operations"].length(), "| Warnings:", plan["warnings"])
+    ## ```
     def plan_migrations(models: list):
         return _plan_migrations(self, models)
 
-    ## Automatically creates missing tables, adds new columns/indexes, and records migration history safely.
-    ## @param models: List of `ModelSpec` definitions.
-    ## @param allow_destructive: Set `true` to permit column-dropping table rebuilds (default `false`).
-    ## @param dry_run: Preview SQL without mutating the database (default `false`).
-    ## @returns Async task resolving to a migration summary dictionary.
+    ## Automatically creates missing tables, adds columns/indexes, rebuilds tables on type or
+    ## constraint diffs, and records history in `_kiranadb_migrations`.
+    ##
+    ## Blocks destructive column drops unless `allow_destructive=true`, while still applying
+    ## safe additive columns and indexes.
+    ##
+    ## @param models: List of `ModelSpec` definitions (parent models first).
+    ## @param allow_destructive: Permit shadow-table rebuilds that drop removed columns
+    ##   (default `false`).
+    ## @param dry_run: Preview planned DDL without mutating the database (default `false`).
+    ## @returns Async task resolving to `{"applied": list, "skipped": list, "warnings": list,
+    ##   "plan": list}`.
+    ## @raises str: On closed handle or DDL execution error (rolls back automatically).
+    ## @see Database.plan_migrations, Database.migration_history
+    ## @example Idempotent startup migration
+    ## ```kirana
+    ## report = await db.auto_migrate([Album, Photo])
+    ## print("Applied:", report["applied"].length())
+    ## ```
+    ## @example Dry-run check before enabling destructive rebuilds
+    ## ```kirana
+    ## preview = await db.auto_migrate([PhotoV2], allow_destructive=false, dry_run=true)
+    ## ```
     def auto_migrate(models: list, allow_destructive: bool = false, dry_run: bool = false):
         return _auto_migrate(self, models, allow_destructive, dry_run)
 
     ## Returns previously applied migration records stored in `_kiranadb_migrations`.
-    ## @returns Async task resolving to a `list` of migration history entries.
+    ##
+    ## @returns Async task resolving to a `list[dict]` (`id`, `name`, `sql`, `applied_at`)
+    ##   ordered by `id ASC`.
+    ## @raises str: On closed handle or query error.
+    ## @see Database.auto_migrate, Database.plan_migrations
+    ## @example Listing applied migrations for diagnostics
+    ## ```kirana
+    ## for m in await db.migration_history():
+    ##     print(m["name"], m["applied_at"])
+    ## ```
     def migration_history():
         return _migration_history(self)
 
-    ## Forces a SQLite WAL checkpoint (`TRUNCATE`) to flush write-ahead log pages into the main database file.
-    ## @returns Async task resolving to the integer status code (`0` on success).
+    ## Forces a SQLite WAL `TRUNCATE` checkpoint to flush WAL frames into the main `.db` file.
+    ##
+    ## Returns `0` immediately on `:memory:` databases. Call before copying a live `.db` file
+    ## for backup or after large bulk imports.
+    ##
+    ## @returns Async task resolving to `0` on success or a negative SQLite error code.
+    ## @raises str: When the database handle is closed.
+    ## @see Database.close
+    ## @example Checkpointing WAL before creating a hot backup
+    ## ```kirana
+    ## rc = await db.checkpoint()
+    ## if rc != 0:
+    ##     print("Checkpoint returned code:", rc)
+    ## ```
     def checkpoint():
         return self.driver.checkpoint()
 
     ## Deterministically closes all reader/writer connections in the SQLite pool.
+    ##
+    ## Marks the handle closed synchronously before releasing native handles (preventing
+    ## use-after-free races) and runs a WAL `TRUNCATE` checkpoint on file-backed databases.
+    ## Idempotent.
+    ##
     ## @returns Async task resolving to `none`.
+    ## @see Database.checkpoint
+    ## @example Closing a database cleanly in a finally block
+    ## ```kirana
+    ## db = await open_db("studio.db", readers=4)
+    ## try:
+    ##     await db.auto_migrate([Photo])
+    ## finally:
+    ##     await db.close()
+    ## ```
     def close():
         return self.driver.close()
 
@@ -209,14 +538,38 @@ def _open_db_sync(path: str, readers: int, lib_path: str) -> Database:
     return Database(drv)
 
 ## Opens a WAL-mode `Database` connection pool asynchronously.
-## @param path: Path to the SQLite database file (or `":memory:"`).
-## @param readers: Number of concurrent WAL read connections (default `4`).
-## @param lib_path: Optional explicit native library path.
-## @returns Async task resolving to a `Database` instance.
-## @example
+##
+## Configures `busy_timeout=10000`, `foreign_keys=ON`, `temp_store=MEMORY`,
+## `cache_size=-16384` (16 MiB per connection), plus `journal_mode=WAL`, `synchronous=NORMAL`,
+## and `mmap_size=268435456` (256 MiB) for file-backed databases. Passing `":memory:"`,
+## `"file::memory:..."`, or a URI with `mode=memory` uses an in-memory database with `0`
+## separate readers.
+##
+## @param path: Path to the SQLite database file, SQLite URI, or `":memory:"`.
+## @param readers: Number of concurrent WAL read connections (`0..16`, default `4`).
+## @param lib_path: Optional explicit native shared-library path (default `""`).
+## @returns Async task resolving to an open `Database` instance.
+## @raises str: When the native library cannot be loaded or SQLite cannot open `path`.
+## @see Database, open_blob_cache
+## @example Opening a file-backed WAL database with 4 concurrent readers
 ## ```kirana
-## db = await open_db("studio.db")
-## await db.auto_migrate([Photo])
+## db = await open_db("studio.db", readers=4)
+## try:
+##     await db.auto_migrate([Photo])
+## finally:
+##     await db.close()
+## ```
+## @example Opening an isolated in-memory database for unit tests
+## ```kirana
+## db = await open_db(":memory:", readers=1)
+## try:
+##     await db.auto_migrate([Photo])
+## finally:
+##     await db.close()
+## ```
+## @example Pinning an explicit native library path in a bundled distribution
+## ```kirana
+## db = await open_db("studio.db", readers=4, lib_path="./dist/lib/kiranadb.dll")
 ## ```
 def open_db(path: str, readers: int = 4, lib_path: str = ""):
     return async _open_db_sync(path, readers, lib_path)

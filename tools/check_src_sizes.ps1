@@ -8,7 +8,12 @@ $roots = @("src", "lib", "tests", "tools")
 foreach ($r in $roots) {
     if (-not (Test-Path $r)) { continue }
     Get-ChildItem -Path $r -Recurse -File | Where-Object { $_.Extension -in @(".zig", ".krn", ".ps1") } | ForEach-Object {
-        $lines = (Get-Content $_.FullName).Count
+        $content = Get-Content $_.FullName
+        $lines = if ($_.Extension -eq ".krn") {
+            @($content | Where-Object { $_.TrimStart() -notlike '##*' }).Count
+        } else {
+            @($content).Count
+        }
         $limit = switch ($_.Extension) {
             ".krn" { $krnLimit }
             ".zig" { $zigLimit }

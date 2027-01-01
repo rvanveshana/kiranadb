@@ -1,9 +1,10 @@
 # kirana: language=en
-## kiranadb.driver — Low-level thread-safe SQLite3 WAL pool driver with pure-async methods.
+## kiranadb.driver — Low-level thread-safe SQLite3 WAL pool driver with sync and async APIs.
 ##
-## Wraps native KiranaDB SQLite3 FFI calls for prepared statement execution, parameter
-## binding, column decoding, atomic writer metadata capture, batched transactions,
-## WAL checkpoints, and deterministic handle lifecycle guards.
+## Wraps native KiranaDB C-ABI calls (`kdb_open`, `kdb_prepare`, `kdb_tx_begin`,
+## `kdb_checkpoint`, etc.) for parameterized statement execution, automatic type binding and
+## decoding, atomic writer metadata capture (`kdb_stmt_changes` / `kdb_stmt_last_insert_rowid`),
+## tokenized M:N-safe transactions, and synchronous closed-handle guards.
 
 from kirana.ffi import (
     close as ffi_close, ptr_is_null, ptr_release,
@@ -46,12 +47,44 @@ def _read_col(lib: int, stmt: int, col: int):
         return buf
     return none
 
-## Low-level SQLite3 WAL connection pool driver providing synchronous and async query APIs.
+## Low-level SQLite3 WAL connection pool driver providing synchronous and pure-async APIs.
+##
+## Can represent either a full WAL pool (`is_tx == false`, owning the native `Pool` and FFI
+## library handle) or a scoped tokenized transaction (`is_tx == true`, borrowing `self.lib`
+## from the parent pool). All public methods guard against use-after-free via `self.closed`.
+##
+## @see open_driver, open_driver_sync, kiranadb.Database
+## @example Running parameterized raw SQL through open_driver
+## ```kirana
+## from kiranadb.driver import open_driver
+##
+## drv = await open_driver(":memory:", readers=1)
+## try:
+##     await drv.exec("CREATE TABLE kv(k TEXT PRIMARY KEY, v INTEGER);")
+##     await drv.execute("INSERT INTO kv(k, v) VALUES (?, ?);", ["hits", 42])
+##     row = await drv.fetch_one("SELECT v FROM kv WHERE k = ?;", ["hits"])
+##     print(row["v"]) # 42
+## finally:
+##     await drv.close()
+## ```
 class SqliteDriver:
-    ## Initializes a `SqliteDriver` around an opened native SQLite pool handle.
+    ## Initializes a `SqliteDriver` around an opened native pool or transaction handle.
+    ##
+    ## Prefer `await open_driver(...)` or `open_driver_sync(...)` in application code.
+    ##
     ## @param lib: Native FFI library handle returned by `load_native`.
-    ## @param handle: Native pointer to the opened SQLite WAL pool handle.
+    ## @param handle: Native pointer to a `Pool` (`kdb_open`) or `TxHandle` (`kdb_tx_begin`).
     ## @param path: Filesystem path (or `":memory:"`) of the opened database.
+    ## @param is_tx: Set `true` when wrapping a scoped `TxHandle` so closing releases only the
+    ##   transaction handle without closing the parent pool or FFI library (default `false`).
+    ## @example Opening a driver via open_driver_sync and inspecting its metadata
+    ## ```kirana
+    ## from kiranadb.driver import open_driver_sync
+    ##
+    ## drv = open_driver_sync(":memory:", 1, "")
+    ## print(drv.path, drv.is_tx, drv.version())
+    ## drv.close_sync()
+    ## ```
     def __init__(lib: int, handle: int, path: str, is_tx: bool = false):
         self.lib = lib
         self.handle = handle
@@ -63,21 +96,46 @@ class SqliteDriver:
         if self.closed:
             raise "KiranaDB: handle is closed"
 
-    ## Returns the native KiranaDB / SQLite version string.
-    ## @returns Version string returned by `kdb_version`.
+    ## Returns the native KiranaDB version string from `kdb_version`.
+    ##
+    ## @returns Version string (for example `"0.1.0"`).
+    ## @raises str: When the driver handle is closed.
+    ## @example Printing the loaded native KiranaDB version
+    ## ```kirana
+    ## print("Native core:", drv.version())
+    ## ```
     def version() -> str:
         self._ensure_open()
         return call_cstr_0(self.lib, "kdb_version")
 
     ## Returns the most recent thread-local SQLite error message recorded on this thread.
-    ## @returns Error message string from `kdb_last_error`.
+    ##
+    ## Backed by a 512-byte thread-local buffer in `src/engine.zig`, so concurrent worker
+    ## threads never overwrite each other's error messages.
+    ##
+    ## @returns Error message string from `kdb_last_error` (or `""` if none recorded).
+    ## @raises str: When the driver handle is closed.
+    ## @example Inspecting thread-local error text after a custom FFI call
+    ## ```kirana
+    ## msg = drv.last_error()
+    ## ```
     def last_error() -> str:
         self._ensure_open()
         return call_ptr_cstr_ret(self.lib, "kdb_last_error", self.handle)
 
-    ## Synchronously executes one or more non-parameterized SQL statements.
-    ## @param sql: Raw SQL statement string (DDL, transaction control, or PRAGMA).
-    ## @returns Non-negative integer status code from `kdb_exec` (raises on SQL error).
+    ## Synchronously executes one or more non-parameterized SQL statements on the writer.
+    ##
+    ## Suitable for DDL (`CREATE TABLE`, `CREATE VIRTUAL TABLE`), PRAGMAs, and multi-statement
+    ## SQL scripts. Always routes to the writer slot.
+    ##
+    ## @param sql: Raw SQL statement string.
+    ## @returns Non-negative integer status code (`0` on success).
+    ## @raises str: When the handle is closed or SQLite reports an execution error.
+    ## @see SqliteDriver.exec, SqliteDriver.execute_sync
+    ## @example Creating a table and FTS5 index synchronously
+    ## ```kirana
+    ## drv.exec_sync("CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(id UNINDEXED, body);")
+    ## ```
     def exec_sync(sql: str) -> int:
         self._ensure_open()
         rc = call_ptr_cstr_i64(self.lib, "kdb_exec", self.handle, sql)
@@ -85,8 +143,28 @@ class SqliteDriver:
             raise "KiranaDB SQL error: " + self.last_error() + " | SQL: " + sql
         return rc
 
-    ## Synchronously begins a tokenized writer-exclusive transaction safe across M:N task migrations.
-    ## @returns Scoped transaction `SqliteDriver` bound to the active transaction handle.
+    ## Synchronously begins a tokenized writer-exclusive `BEGIN IMMEDIATE` transaction.
+    ##
+    ## Returns a new scoped `SqliteDriver` (`is_tx == true`) backed by a native `TxHandle`
+    ## (`kdb_tx_begin`). All reads and writes executed on the returned driver route to the
+    ## writer slot for read-your-own-writes isolation, even across M:N task thread migrations.
+    ##
+    ## @returns Scoped transaction `SqliteDriver` bound to the active `TxHandle`.
+    ## @raises str: When the handle is closed or `BEGIN IMMEDIATE` fails.
+    ## @note Always commit/rollback and call `close_tx_sync()` (or `abort_tx_sync()` on error)
+    ##   to release the writer gate and native handle.
+    ## @see SqliteDriver.commit_tx_sync, SqliteDriver.rollback_tx_sync, SqliteDriver.abort_tx_sync
+    ## @example Manual transaction lifecycle with guaranteed rollback on error
+    ## ```kirana
+    ## tx = drv.begin_tx_sync()
+    ## try:
+    ##     tx.execute_sync("INSERT INTO kv(k, v) VALUES (?, ?);", ["a", 1])
+    ##     tx.commit_tx_sync()
+    ##     tx.close_tx_sync()
+    ## except err:
+    ##     tx.abort_tx_sync()
+    ##     raise err
+    ## ```
     def begin_tx_sync() -> SqliteDriver:
         self._ensure_open()
         tx_ptr = call_ptr_1(self.lib, "kdb_tx_begin", self.handle)
@@ -95,7 +173,17 @@ class SqliteDriver:
         return SqliteDriver(self.lib, tx_ptr, self.path, true)
 
     ## Synchronously commits a scoped transaction driver returned by `begin_tx_sync`.
-    ## @returns `0` on success (raises on SQLite error).
+    ##
+    ## Releases the writer gate once SQLite returns to autocommit mode.
+    ##
+    ## @returns `0` on success.
+    ## @raises str: When the handle is closed or `COMMIT` fails.
+    ## @see SqliteDriver.begin_tx_sync, SqliteDriver.close_tx_sync
+    ## @example Committing and closing a scoped transaction
+    ## ```kirana
+    ## tx.commit_tx_sync()
+    ## tx.close_tx_sync()
+    ## ```
     def commit_tx_sync() -> int:
         self._ensure_open()
         rc = call_ptr_i64(self.lib, "kdb_tx_commit", self.handle)
@@ -104,7 +192,17 @@ class SqliteDriver:
         return rc
 
     ## Synchronously rolls back a scoped transaction driver returned by `begin_tx_sync`.
-    ## @returns `0` on success (raises on SQLite error).
+    ##
+    ## Releases the writer gate and reverts all uncommitted writes.
+    ##
+    ## @returns `0` on success.
+    ## @raises str: When the handle is closed or `ROLLBACK` fails.
+    ## @see SqliteDriver.abort_tx_sync, SqliteDriver.close_tx_sync
+    ## @example Rolling back an uncommitted transaction explicitly
+    ## ```kirana
+    ## tx.rollback_tx_sync()
+    ## tx.close_tx_sync()
+    ## ```
     def rollback_tx_sync() -> int:
         self._ensure_open()
         rc = call_ptr_i64(self.lib, "kdb_tx_rollback", self.handle)
@@ -112,8 +210,17 @@ class SqliteDriver:
             raise "KiranaDB ROLLBACK error: " + self.last_error()
         return rc
 
-    ## Synchronously releases a scoped transaction handle (rolling back automatically if uncommitted).
+    ## Synchronously releases a scoped transaction handle (auto-rolling back if still active).
+    ##
+    ## Marks `self.closed = true` and frees the `TxHandle` without closing the parent pool's
+    ## FFI library. Idempotent.
+    ##
     ## @returns `none`.
+    ## @see SqliteDriver.begin_tx_sync, SqliteDriver.abort_tx_sync
+    ## @example Releasing a transaction handle after commit
+    ## ```kirana
+    ## tx.close_tx_sync()
+    ## ```
     def close_tx_sync():
         if not self.closed:
             self.closed = true
@@ -121,8 +228,24 @@ class SqliteDriver:
             ptr_release(self.handle)
         return none
 
-    ## Synchronously rolls back and closes a scoped transaction handle after an error.
-    ## @returns Diagnostic note string if rollback itself failed, otherwise `""`.
+    ## Synchronously rolls back and closes a scoped transaction handle during error recovery.
+    ##
+    ## Attempts `rollback_tx_sync()`, captures any secondary rollback error into a diagnostic
+    ## string instead of masking the original exception, and always calls `close_tx_sync()`.
+    ##
+    ## @returns Empty string `""` when rollback succeeded, or `" (rollback failed: ...)"` if
+    ##   rollback itself raised an error.
+    ## @see SqliteDriver.begin_tx_sync, kiranadb.Database.atomic
+    ## @example Preserving the original error while aborting a failed transaction
+    ## ```kirana
+    ## try:
+    ##     tx.execute_sync("INSERT INTO items(code) VALUES (?);", ["dup"])
+    ##     tx.commit_tx_sync()
+    ##     tx.close_tx_sync()
+    ## except err:
+    ##     note = tx.abort_tx_sync()
+    ##     raise str(err) + note
+    ## ```
     def abort_tx_sync() -> str:
         rb_note = ""
         try:
@@ -132,16 +255,44 @@ class SqliteDriver:
         self.close_tx_sync()
         return rb_note
 
-    ## Synchronously executes a WAL `TRUNCATE` checkpoint on the writer connection.
-    ## @returns `0` on success or negative SQLite error code.
+    ## Synchronously executes a WAL `SQLITE_CHECKPOINT_TRUNCATE` on the writer connection.
+    ##
+    ## Flushes WAL frames back into the main `.db` file and truncates the `-wal` file to zero
+    ## bytes. Returns `0` immediately on `:memory:` databases.
+    ##
+    ## @returns `0` on success, or a negative SQLite error code if checkpointing failed.
+    ## @raises str: When the driver handle is closed.
+    ## @see SqliteDriver.checkpoint
+    ## @example Checkpointing before copying a live database file
+    ## ```kirana
+    ## rc = drv.checkpoint_sync()
+    ## ```
     def checkpoint_sync() -> int:
         self._ensure_open()
         return call_ptr_i64(self.lib, "kdb_checkpoint", self.handle)
 
     ## Synchronously executes a parameterized `SELECT` query and materializes all result rows.
+    ##
+    ## Read-only queries automatically route to a round-robin WAL reader slot (verified via
+    ## `sqlite3_stmt_readonly`) unless called on a transaction handle or an in-memory database.
+    ## Column names are fetched lazily after the first `SQLITE_ROW` so SQLite schema
+    ## auto-reprepares after `ALTER TABLE` yield fresh column metadata.
+    ##
     ## @param sql: Parameterized SQL query using `?` placeholders.
-    ## @param params: List of positional parameter values to bind, or `none`.
+    ## @param params: List of positional parameter values to bind (`none`, `bool`, `int`,
+    ##   `float`, `buffer`, or `str`), or `none` when no parameters are needed.
     ## @returns List of row dictionaries mapping column names to decoded Kirana values.
+    ## @raises str: On closed handle, prepare error, bind error, or step error.
+    ## @see SqliteDriver.query, SqliteDriver.fetch_one
+    ## @example Running a parameterized SELECT inside a db.atomic() callback
+    ## ```kirana
+    ## rows = tx_db.driver.query_sync('SELECT "balance" FROM "accounts" WHERE "id" = ?;', ["alice"])
+    ## print(rows[0]["balance"])
+    ## ```
+    ## @example Running a query without parameters
+    ## ```kirana
+    ## pragmas = drv.query_sync("PRAGMA journal_mode;", none)
+    ## ```
     def query_sync(sql: str, params) -> list:
         self._ensure_open()
         stmt = call_ptr_cstr_ptr(self.lib, "kdb_prepare", self.handle, sql)
@@ -182,10 +333,26 @@ class SqliteDriver:
             ptr_release(stmt)
         return rows
 
-    ## Synchronously executes a single parameterized write statement (`INSERT`, `UPDATE`, or `DELETE`).
+    ## Synchronously executes a single parameterized write statement (`INSERT`, `UPDATE`, `DELETE`).
+    ##
+    ## Captures `kdb_stmt_changes` and `kdb_stmt_last_insert_rowid` atomically before
+    ## `kdb_finalize` releases the writer lock, preventing concurrent writers from racing on
+    ## connection-level counters. Always finalizes the statement in a `finally` block.
+    ##
     ## @param sql: Parameterized SQL write statement using `?` placeholders.
     ## @param params: List of positional parameter values to bind, or `none`.
-    ## @returns Dictionary containing `"changes"` (affected row count) and `"last_rowid"` (last insert rowid).
+    ## @returns Dictionary `{"changes": int, "last_rowid": int}`.
+    ## @raises str: On closed handle, prepare error, bind error, or SQLite constraint error.
+    ## @see SqliteDriver.execute, SqliteDriver.execute_many_sync
+    ## @example Performing a conditional UPDATE inside db.atomic()
+    ## ```kirana
+    ## res = tx_db.driver.execute_sync(
+    ##     'UPDATE "accounts" SET "balance" = "balance" - ? WHERE "id" = ? AND "balance" >= ?;',
+    ##     [300, "alice", 300]
+    ## )
+    ## if res["changes"] == 0:
+    ##     raise "Insufficient funds"
+    ## ```
     def execute_sync(sql: str, params) -> dict:
         self._ensure_open()
         stmt = call_ptr_cstr_ptr(self.lib, "kdb_prepare", self.handle, sql)
@@ -216,10 +383,24 @@ class SqliteDriver:
             "last_rowid": last_rowid
         }
 
-    ## Synchronously executes a parameterized SQL statement across all `param_rows` in a transaction.
-    ## @param sql: Parameterized SQL statement prepared once and reused for each row.
-    ## @param param_rows: List of positional parameter lists to execute in sequence.
-    ## @returns Total number of parameter rows executed (rolls back and re-raises on error).
+    ## Synchronously executes a parameterized statement across `param_rows` in one transaction.
+    ##
+    ## Opens a `TxHandle` (`begin_tx_sync`), prepares `sql` once, resets and rebinds for every
+    ## row in `param_rows`, and commits atomically. On any error, rolls back the entire batch
+    ## and re-raises.
+    ##
+    ## @param sql: Parameterized SQL statement prepared once and reused for every row.
+    ## @param param_rows: List of positional parameter lists (one list per execution).
+    ## @returns Total number of parameter rows executed.
+    ## @raises str: On closed handle, prepare error, bind error, or SQLite constraint failure.
+    ## @see SqliteDriver.execute_many, SqliteDriver.execute_sync
+    ## @example Inserting a batch of rows in a single transaction
+    ## ```kirana
+    ## count = drv.execute_many_sync(
+    ##     "INSERT INTO kv(k, v) VALUES (?, ?);",
+    ##     [["a", 1], ["b", 2], ["c", 3]]
+    ## )
+    ## ```
     def execute_many_sync(sql: str, param_rows: list) -> int:
         self._ensure_open()
         tx = self.begin_tx_sync()
@@ -254,8 +435,18 @@ class SqliteDriver:
             raise e
         return total
 
-    ## Synchronously closes the native SQLite pool handle and releases its pointer if open.
+    ## Synchronously closes the native SQLite pool (or transaction handle) and releases FFI.
+    ##
+    ## When `self.is_tx` is `true`, delegates to `close_tx_sync()`. Otherwise closes all WAL
+    ## readers, runs `SQLITE_CHECKPOINT_TRUNCATE` on file-backed writers, closes the writer,
+    ## and closes the FFI library handle. Idempotent.
+    ##
     ## @returns `none`.
+    ## @see SqliteDriver.close
+    ## @example Closing a synchronously opened driver
+    ## ```kirana
+    ## drv.close_sync()
+    ## ```
     def close_sync():
         if not self.closed:
             if self.is_tx:
@@ -269,53 +460,115 @@ class SqliteDriver:
     # --- Pure-Async Public API (non-blocking worker execution) ---
 
     ## Asynchronously executes one or more non-parameterized SQL statements on a worker thread.
-    ## @param sql: Raw SQL statement string.
-    ## @returns Async task resolving to the integer status code from `exec_sync`.
+    ##
+    ## @param sql: Raw SQL statement string (DDL, PRAGMA, or virtual table creation).
+    ## @returns Async task resolving to the integer status code (`0` on success).
+    ## @raises str: On closed handle or SQLite execution error.
+    ## @see SqliteDriver.exec_sync
+    ## @example Creating an FTS5 virtual table asynchronously
+    ## ```kirana
+    ## await drv.exec("CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(id UNINDEXED, body);")
+    ## ```
     def exec(sql: str):
         self._ensure_open()
         return async _drv_exec_sync(self, sql)
 
     ## Asynchronously executes a parameterized `SELECT` query and returns all rows.
+    ##
+    ## Routes read-only queries to the WAL reader pool automatically; writable CTEs and queries
+    ## executed inside an active transaction route to the writer.
+    ##
     ## @param sql: Parameterized SQL query using `?` placeholders.
     ## @param params: Optional list of bound parameter values (default `none`).
-    ## @returns Async task resolving to a `list` of row dictionaries.
+    ## @returns Async task resolving to a `list[dict]` of decoded rows.
+    ## @raises str: On closed handle, prepare error, bind error, or step error.
+    ## @see SqliteDriver.fetch_one, SqliteDriver.query_sync
+    ## @example Running a parameterized SELECT asynchronously
+    ## ```kirana
+    ## rows = await drv.query("SELECT k, v FROM kv WHERE v >= ? ORDER BY v DESC;", [10])
+    ## ```
     def query(sql: str, params = none):
         self._ensure_open()
         return async _drv_query_sync(self, sql, params)
 
     ## Asynchronously executes a parameterized `SELECT` query and returns only the first row.
+    ##
     ## @param sql: Parameterized SQL query using `?` placeholders.
     ## @param params: Optional list of bound parameter values (default `none`).
     ## @returns Async task resolving to the first row dictionary, or `none` if no rows match.
+    ## @raises str: On closed handle, prepare error, bind error, or step error.
+    ## @see SqliteDriver.query
+    ## @example Checking SQLite journal mode with fetch_one
+    ## ```kirana
+    ## row = await drv.fetch_one("PRAGMA journal_mode;")
+    ## print(row["journal_mode"]) # "wal" on disk
+    ## ```
     def fetch_one(sql: str, params = none):
         self._ensure_open()
         return async _fetch_one_sync(self, sql, params)
 
-    ## Asynchronously executes a single parameterized write statement (`INSERT`, `UPDATE`, or `DELETE`).
+    ## Asynchronously executes a single parameterized write statement (`INSERT`, `UPDATE`, `DELETE`).
+    ##
     ## @param sql: Parameterized SQL write statement using `?` placeholders.
     ## @param params: Optional list of bound parameter values (default `none`).
-    ## @returns Async task resolving to a dictionary with `"changes"` and `"last_rowid"` keys.
+    ## @returns Async task resolving to `{"changes": int, "last_rowid": int}`.
+    ## @raises str: On closed handle, prepare/bind error, or SQLite constraint violation.
+    ## @see SqliteDriver.execute_many, SqliteDriver.execute_sync
+    ## @example Inserting a row and reading its generated rowid
+    ## ```kirana
+    ## res = await drv.execute("INSERT INTO kv(k, v) VALUES (?, ?);", ["score", 99])
+    ## print("Affected:", res["changes"], "| Rowid:", res["last_rowid"])
+    ## ```
     def execute(sql: str, params = none):
         self._ensure_open()
         return async _drv_execute_sync(self, sql, params)
 
-    ## Asynchronously executes a parameterized SQL statement across `param_rows` in a transaction.
-    ## @param sql: Parameterized SQL statement.
+    ## Asynchronously executes a parameterized SQL statement across `param_rows` in one transaction.
+    ##
+    ## @param sql: Parameterized SQL statement prepared once and reused for every row.
     ## @param param_rows: List of positional parameter lists.
     ## @returns Async task resolving to the total number of parameter rows executed.
+    ## @raises str: On closed handle, prepare/bind error, or SQLite error (rolls back batch).
+    ## @see SqliteDriver.execute_many_sync, SqliteDriver.execute
+    ## @example Bulk inserting telemetry samples asynchronously
+    ## ```kirana
+    ## n = await drv.execute_many(
+    ##     "INSERT INTO samples(ts, val) VALUES (?, ?);",
+    ##     [[1000, 1.5], [2000, 2.5]]
+    ## )
+    ## ```
     def execute_many(sql: str, param_rows: list):
         self._ensure_open()
         return async _drv_execute_many_sync(self, sql, param_rows)
 
-    ## Asynchronously triggers a SQLite WAL checkpoint on the database handle.
-    ## @returns Async task resolving to the integer status code from `kdb_checkpoint`.
+    ## Asynchronously triggers a WAL `SQLITE_CHECKPOINT_TRUNCATE` checkpoint on the database.
+    ##
+    ## @returns Async task resolving to `0` on success or a negative SQLite error code.
+    ## @raises str: When the driver handle is closed.
+    ## @see SqliteDriver.checkpoint_sync
+    ## @example Flushing WAL pages after a large bulk import
+    ## ```kirana
+    ## rc = await drv.checkpoint()
+    ## ```
     def checkpoint():
         self._ensure_open()
         return async _drv_checkpoint_sync(self)
 
     ## Asynchronously closes the SQLite connection pool and releases native resources.
-    ## Marks the handle closed synchronously so subsequent calls cannot race on a freed handle.
+    ##
+    ## Marks `self.closed = true` synchronously before spawning async cleanup so subsequent
+    ## calls cannot race on a freed native handle. Idempotent.
+    ##
     ## @returns Async task resolving to `none`.
+    ## @see SqliteDriver.close_sync
+    ## @example Closing a driver in a finally block
+    ## ```kirana
+    ## drv = await open_driver("analytics.db", readers=2)
+    ## try:
+    ##     print(await drv.fetch_one("SELECT 1 AS ok;"))
+    ## finally:
+    ##     await drv.close()
+    ## ```
     def close():
         if self.closed:
             return async _drv_noop()
@@ -357,10 +610,26 @@ def _fetch_one_sync(drv: SqliteDriver, sql: str, params):
     return rows[0]
 
 ## Synchronously loads the native KiranaDB library and opens a WAL-mode `SqliteDriver`.
-## @param path: Filesystem path to the SQLite database file (or `":memory:"`).
-## @param readers: Number of concurrent WAL reader connections to allocate.
-## @param lib_path: Explicit path to the native KiranaDB shared library, or `""` for auto-discovery.
-## @returns Connected `SqliteDriver` instance (raises if opening fails).
+##
+## Clamps `readers` to `0..16` for file-backed databases and forces `0` readers for
+## `:memory:`, `file::memory:...`, or `mode=memory` URIs so all statements share the private
+## in-memory database.
+##
+## @param path: Filesystem path to the SQLite database file, SQLite URI, or `":memory:"`.
+## @param readers: Number of concurrent WAL reader connections to open (`0..16`).
+## @param lib_path: Explicit path to the native shared library, or `""` for auto-discovery.
+## @returns Connected `SqliteDriver` instance.
+## @raises str: When the native library cannot be loaded or SQLite cannot open `path`.
+## @see open_driver, kiranadb.Database
+## @example Opening a synchronous driver and wrapping it in Database
+## ```kirana
+## from kiranadb import Database
+## from kiranadb.driver import open_driver_sync
+##
+## drv = open_driver_sync(":memory:", 1, "")
+## db = Database(drv)
+## await db.close()
+## ```
 def open_driver_sync(path: str, readers: int, lib_path: str) -> SqliteDriver:
     lib = load_native(lib_path)
     handle = call_ptr_cstr_i64_i64(lib, "kdb_open", path, readers, 0)
@@ -369,10 +638,21 @@ def open_driver_sync(path: str, readers: int, lib_path: str) -> SqliteDriver:
         raise "KiranaDB failed to open database: " + path
     return SqliteDriver(lib, handle, path)
 
-## Asynchronously opens a WAL-mode `SqliteDriver` connection pool.
-## @param path: Filesystem path to the SQLite database file (or `":memory:"`).
-## @param readers: Number of concurrent WAL reader connections (default `4`).
-## @param lib_path: Optional explicit path to the native KiranaDB shared library.
+## Asynchronously opens a WAL-mode `SqliteDriver` connection pool on a worker thread.
+##
+## @param path: Filesystem path to the SQLite database file, SQLite URI, or `":memory:"`.
+## @param readers: Number of concurrent WAL reader connections (`0..16`, default `4`).
+## @param lib_path: Optional explicit path to the native shared library (default `""`).
 ## @returns Async task resolving to a connected `SqliteDriver` instance.
+## @raises str: When the native library cannot be loaded or opening `path` fails.
+## @see open_driver_sync, kiranadb.open_db
+## @example Opening a low-level WAL driver for raw SQL queries
+## ```kirana
+## from kiranadb.driver import open_driver
+##
+## drv = await open_driver("telemetry.db", readers=4)
+## rows = await drv.query("SELECT 1 + 1 AS sum;")
+## await drv.close()
+## ```
 def open_driver(path: str, readers: int = 4, lib_path: str = ""):
     return async open_driver_sync(path, readers, lib_path)

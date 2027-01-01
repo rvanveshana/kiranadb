@@ -1,9 +1,10 @@
 # kirana: language=en
 ## kiranadb.blob_cache — Pure-async zero-copy SQLite WAL LRU BlobCache.
 ##
-## Provides persistent binary blob caching backed by SQLite WAL mode with
-## size-bounded automatic LRU eviction, TOCTOU-safe exact-length reads,
-## handle lifecycle guards, and both synchronous and non-blocking async APIs.
+## Stores binary buffers (thumbnails, decoded previews, embeddings) in a single WAL-mode
+## SQLite database with 8 KB pages, 256 MiB memory-mapped reads, a `WITHOUT ROWID` primary
+## key, restart-seeded monotonic LRU ticks, automatic transactional eviction, TOCTOU-safe
+## exact-length reads, and synchronous closed-handle guards.
 
 from kirana.ffi import (
     close as ffi_close, ptr_is_null, ptr_release,
@@ -14,12 +15,44 @@ from kirana.buffers import bytes_alloc, slice as buf_slice
 from kiranadb.loader import load_native
 
 ## Persistent SQLite WAL-backed LRU cache for binary buffers.
+##
+## Open instances via `await open_blob_cache(path, max_mb=512)` rather than constructing
+## `BlobCache` directly. Every method checks `self.closed` before crossing FFI and raises
+## `"BlobCache: handle is closed"` after `close()` or `close_sync()`.
+##
+## @see open_blob_cache
+## @example Caching thumbnails with async put, fetch, stats, and deterministic close
+## ```kirana
+## from kirana.buffers import bytes_alloc, fill
+## from kiranadb import open_blob_cache
+##
+## cache = await open_blob_cache("thumbs.cache.db", max_mb=256)
+## try:
+##     buf = bytes_alloc(1024)
+##     fill(buf, 0x2A)
+##     await cache.put("img:42:320", buf)
+##     hit = await cache.fetch("img:42:320")
+##     print(await cache.stats())
+## finally:
+##     await cache.close()
+## ```
 class BlobCache:
     ## Initializes a `BlobCache` wrapper around an opened native cache handle.
+    ##
+    ## Prefer calling `await open_blob_cache(path, max_mb=512)` so native library discovery,
+    ## schema initialization, and null-pointer validation are handled automatically.
+    ##
     ## @param lib: Native FFI library handle returned by `load_native`.
-    ## @param handle: Native pointer to the opened SQLite blob cache instance.
-    ## @param path: Filesystem path to the backing SQLite cache database.
+    ## @param handle: Native pointer to the opened SQLite blob cache instance (`kdb_cache_open`).
+    ## @param path: Filesystem path (or `":memory:"`) of the backing SQLite cache database.
     ## @param max_mb: Configured maximum cache size budget in megabytes.
+    ## @example Wrapping a manually opened native cache handle
+    ## ```kirana
+    ## # Prefer open_blob_cache() in application code.
+    ## cache = await open_blob_cache(":memory:", max_mb=64)
+    ## print(cache.path, cache.max_mb)
+    ## await cache.close()
+    ## ```
     def __init__(lib: int, handle: int, path: str, max_mb: int):
         self.lib = lib
         self.handle = handle
@@ -31,10 +64,33 @@ class BlobCache:
         if self.closed:
             raise "BlobCache: handle is closed"
 
-    ## Synchronously inserts or replaces a binary buffer under `key` (auto-evicting LRU entries if over `max_mb`).
+    ## Synchronously inserts or replaces a binary buffer under `key`.
+    ##
+    ## Records the entry with a monotonically increasing LRU tick (seeded from
+    ## `MAX(last_accessed) + 1` on open). If total stored bytes exceed the configured `max_mb`
+    ## budget after the write, automatically evicts least-recently-used entries inside a
+    ## `BEGIN IMMEDIATE` / `COMMIT` transaction.
+    ##
     ## @param key: Unique string key identifying the cached blob.
-    ## @param buf: Binary buffer containing the payload bytes to store.
-    ## @returns Number of bytes written (raises on failure or if closed).
+    ## @param buf: Binary buffer (`kirana.buffers`) containing the payload bytes to store.
+    ## @returns Number of bytes written (`>= 0`).
+    ## @raises str: When the cache is closed or the native `kdb_cache_put` call fails.
+    ## @see BlobCache.put, BlobCache.get_sync
+    ## @example Inserting and replacing a cached thumbnail synchronously
+    ## ```kirana
+    ## from kirana.buffers import bytes_alloc, fill
+    ##
+    ## buf = bytes_alloc(128)
+    ## fill(buf, 11)
+    ## n = cache.put_sync("img:1:320", buf)
+    ## ```
+    ## @example Handling writes to a closed cache handle
+    ## ```kirana
+    ## try:
+    ##     cache.put_sync("k1", buf)
+    ## except err:
+    ##     print(err) # "BlobCache: handle is closed"
+    ## ```
     def put_sync(key: str, buf) -> int:
         self._ensure_open()
         rc = call_ptr_cstr_buf_i64(self.lib, "kdb_cache_put", self.handle, key, buf)
@@ -42,9 +98,28 @@ class BlobCache:
             raise "BlobCache put failed for key: " + key
         return rc
 
-    ## Synchronously retrieves the cached binary buffer for `key`, retrying cleanly on concurrent size changes.
+    ## Synchronously retrieves the cached binary buffer for `key` with TOCTOU-safe sizing.
+    ##
+    ## Queries the current byte length via `kdb_cache_size`, allocates an exact buffer, and
+    ## reads via `kdb_cache_get`. If another writer replaces `key` with a larger payload between
+    ## calls, retries up to 5 times without truncation; if replaced with a smaller payload, slices
+    ## the buffer to the exact returned length. Successful reads bump the entry's LRU tick.
+    ##
     ## @param key: Unique string key to look up.
-    ## @returns Exact-sized `bytes` buffer with the cached payload, or `none` on cache miss.
+    ## @returns Exact-sized `buffer` with the cached payload, or `none` on cache miss.
+    ## @raises str: When the cache is closed or concurrent size changes exceed 5 retries.
+    ## @see BlobCache.fetch, BlobCache.size_sync
+    ## @example Reading a hit and handling a cache miss
+    ## ```kirana
+    ## hit = cache.get_sync("img:1:320")
+    ## if hit == none:
+    ##     print("Cache miss — generate thumbnail")
+    ## ```
+    ## @example Promoting an entry in LRU order on read
+    ## ```kirana
+    ## # Touching "k1" updates its last_accessed tick so older keys evict first
+    ## data = cache.get_sync("k1")
+    ## ```
     def get_sync(key: str):
         self._ensure_open()
         sz = call_ptr_cstr_i64(self.lib, "kdb_cache_size", self.handle, key)
@@ -66,34 +141,86 @@ class BlobCache:
         raise "BlobCache get failed after concurrent size changes for key: " + key
 
     ## Synchronously queries the stored byte length of `key` without copying payload bytes.
+    ##
+    ## Does not modify the entry's LRU `last_accessed` tick.
+    ##
     ## @param key: Unique string key to inspect.
-    ## @returns Payload size in bytes, or `-1` if absent.
+    ## @returns Payload size in bytes (`>= 0`), or `-1` if `key` is absent.
+    ## @raises str: When the cache handle is closed.
+    ## @see BlobCache.size, BlobCache.has_sync
+    ## @example Checking cached payload size before deciding to fetch
+    ## ```kirana
+    ## n = cache.size_sync("img:1:1024")
+    ## if n >= 0:
+    ##     print("Cached bytes:", n)
+    ## ```
     def size_sync(key: str) -> int:
         self._ensure_open()
         return call_ptr_cstr_i64(self.lib, "kdb_cache_size", self.handle, key)
 
-    ## Synchronously checks whether `key` exists in the cache.
+    ## Synchronously checks whether `key` exists in the cache without updating LRU order.
+    ##
     ## @param key: Unique string key to test.
-    ## @returns `true` if `key` is cached, otherwise `false`.
+    ## @returns `true` if `key` is cached (`size_sync(key) >= 0`), otherwise `false`.
+    ## @raises str: When the cache handle is closed.
+    ## @see BlobCache.has, BlobCache.size_sync
+    ## @example Checking cache membership before decoding a RAW preview
+    ## ```kirana
+    ## if not cache.has_sync("raw:101:preview"):
+    ##     print("Needs decode")
+    ## ```
     def has_sync(key: str) -> bool:
         return self.size_sync(key) >= 0
 
     ## Synchronously deletes the cached entry for `key`.
+    ##
     ## @param key: Unique string key to remove.
-    ## @returns Number of entries deleted (`1` or `0`).
+    ## @returns Number of entries deleted (`1` if present, `0` if absent).
+    ## @raises str: When the cache handle is closed.
+    ## @see BlobCache.delete
+    ## @example Invalidating a stale thumbnail after image edits
+    ## ```kirana
+    ## removed = cache.delete_sync("img:1:320")
+    ## print("Removed:", removed)
+    ## ```
     def delete_sync(key: str) -> int:
         self._ensure_open()
         return call_ptr_cstr_i64(self.lib, "kdb_cache_delete", self.handle, key)
 
     ## Synchronously evicts least-recently-used entries until total usage is at most `max_bytes`.
+    ##
+    ## Deletes oldest keys (ordered by `last_accessed ASC`) in 64-key batches inside a
+    ## `BEGIN IMMEDIATE` / `COMMIT` transaction. Pass `-1` (default) to enforce the cache's
+    ## configured `max_mb` budget, or `0` to clear all cached entries.
+    ##
     ## @param max_bytes: Target byte cap, or `-1` to use the configured `max_mb` budget.
-    ## @returns Number of entries evicted.
+    ## @returns Number of entries evicted (`0` if already within budget).
+    ## @raises str: When the cache handle is closed.
+    ## @see BlobCache.evict_lru, BlobCache.stats_sync
+    ## @example Trimming cache usage to a 10 MiB budget
+    ## ```kirana
+    ## evicted = cache.evict_lru_sync(10 * 1024 * 1024)
+    ## print("Evicted entries:", evicted)
+    ## ```
+    ## @example Clearing all cached entries by passing max_bytes=0
+    ## ```kirana
+    ## cleared = cache.evict_lru_sync(0)
+    ## ```
     def evict_lru_sync(max_bytes: int = -1) -> int:
         self._ensure_open()
         return call_ptr_i64_i64(self.lib, "kdb_cache_evict", self.handle, max_bytes, 0)
 
-    ## Synchronously queries current cache entry count and total byte usage.
-    ## @returns Dictionary containing `"count"` (entry count) and `"bytes"` (total stored bytes).
+    ## Synchronously queries current cache entry count and total stored payload bytes.
+    ##
+    ## @returns Dictionary containing `"count"` (`int`, number of entries) and `"bytes"`
+    ##   (`int`, sum of stored payload sizes in bytes).
+    ## @raises str: When the cache handle is closed.
+    ## @see BlobCache.stats
+    ## @example Inspecting cache occupancy synchronously
+    ## ```kirana
+    ## st = cache.stats_sync()
+    ## print("Entries:", st["count"], "| Bytes:", st["bytes"])
+    ## ```
     def stats_sync() -> dict:
         self._ensure_open()
         return {
@@ -101,8 +228,17 @@ class BlobCache:
             "bytes": call_ptr_i64_i64(self.lib, "kdb_cache_stats", self.handle, 1, 0)
         }
 
-    ## Synchronously closes the native cache handle and releases its pointer if open.
+    ## Synchronously closes the native cache handle, checkpoints WAL (on disk), and releases FFI.
+    ##
+    ## Idempotent: calling `close_sync()` on an already-closed cache is a safe no-op.
+    ##
     ## @returns `none`.
+    ## @see BlobCache.close
+    ## @example Closing a cache cleanly in a synchronous cleanup block
+    ## ```kirana
+    ## cache.close_sync()
+    ## cache.close_sync() # safe no-op
+    ## ```
     def close_sync():
         if not self.closed:
             self.closed = true
@@ -113,58 +249,154 @@ class BlobCache:
 
     # --- Pure-Async Public API ---
 
-    ## Asynchronously inserts or replaces a binary buffer under `key`.
+    ## Asynchronously inserts or replaces a binary buffer under `key` on a worker thread.
+    ##
+    ## Automatically enforces the configured `max_mb` LRU cap inside a transaction when the
+    ## write pushes total stored bytes over budget.
+    ##
     ## @param key: Unique string key identifying the cached blob.
-    ## @param buf: Binary buffer containing the payload bytes to store.
+    ## @param buf: Binary buffer (`kirana.buffers`) containing the payload bytes to store.
     ## @returns Async task resolving to the number of bytes written.
+    ## @raises str: When the cache is closed or the native write fails.
+    ## @see BlobCache.fetch, BlobCache.put_sync
+    ## @example Caching a rendered thumbnail asynchronously
+    ## ```kirana
+    ## written = await cache.put("photo:p1:320", thumb_buf)
+    ## print("Cached bytes:", written)
+    ## ```
+    ## @example Overwriting an existing key refreshes its payload and LRU tick
+    ## ```kirana
+    ## await cache.put("photo:p1:320", updated_thumb_buf)
+    ## ```
     def put(key: str, buf):
         self._ensure_open()
         return async _cache_put_sync(self, key, buf)
 
     ## Asynchronously retrieves the cached binary buffer for `key`.
+    ##
+    ## Performs TOCTOU-safe exact-length reading and updates the entry's LRU access tick on
+    ## cache hit. Returns `none` on cache miss.
+    ##
     ## @param key: Unique string key to look up.
-    ## @returns Async task resolving to an exact-sized `bytes` buffer, or `none` on cache miss.
+    ## @returns Async task resolving to an exact-sized `buffer`, or `none` on cache miss.
+    ## @raises str: When the cache is closed or concurrent size changes exceed retry limits.
+    ## @see BlobCache.put, BlobCache.get_sync
+    ## @example Cache-aside thumbnail fetch with fallback decode
+    ## ```kirana
+    ## buf = await cache.fetch("photo:p1:320")
+    ## if buf == none:
+    ##     buf = decode_thumbnail("p1")
+    ##     await cache.put("photo:p1:320", buf)
+    ## ```
+    ## @example Fanning out multiple thumbnail fetches concurrently
+    ## ```kirana
+    ## t1 = cache.fetch("photo:p1:320")
+    ## t2 = cache.fetch("photo:p2:320")
+    ## b1 = await t1
+    ## b2 = await t2
+    ## ```
     def fetch(key: str):
         self._ensure_open()
         return async _cache_get_sync(self, key)
 
     ## Asynchronously queries the byte size of the cached blob for `key` without copying data.
+    ##
+    ## Does not modify LRU order.
+    ##
     ## @param key: Unique string key to inspect.
     ## @returns Async task resolving to the blob size in bytes, or `-1` if absent.
+    ## @raises str: When the cache handle is closed.
+    ## @see BlobCache.has, BlobCache.size_sync
+    ## @example Inspecting entry size before fetching
+    ## ```kirana
+    ## sz = await cache.size("photo:p1:full")
+    ## print("Size:", sz)
+    ## ```
     def size(key: str):
         self._ensure_open()
         return async _cache_size_sync(self, key)
 
     ## Asynchronously checks whether `key` currently exists in the cache.
+    ##
+    ## Does not bump `last_accessed`, making it suitable for inspection and tests.
+    ##
     ## @param key: Unique string key to test.
     ## @returns Async task resolving to `true` if `key` is cached, otherwise `false`.
+    ## @raises str: When the cache handle is closed.
+    ## @see BlobCache.size, BlobCache.has_sync
+    ## @example Checking whether a preview is already cached
+    ## ```kirana
+    ## if await cache.has("photo:p1:320"):
+    ##     print("Warm cache hit available")
+    ## ```
     def has(key: str):
         self._ensure_open()
         return async _cache_has_sync(self, key)
 
     ## Asynchronously deletes the cached entry for `key`.
+    ##
     ## @param key: Unique string key to remove.
     ## @returns Async task resolving to the number of deleted entries (`1` or `0`).
+    ## @raises str: When the cache handle is closed.
+    ## @see BlobCache.delete_sync, BlobCache.evict_lru
+    ## @example Invalidating a single cached entry after an edit
+    ## ```kirana
+    ## removed = await cache.delete("photo:p1:320")
+    ## ```
     def delete(key: str):
         self._ensure_open()
         return async _cache_del_sync(self, key)
 
     ## Asynchronously evicts least-recently-used entries until usage fits within `max_bytes`.
-    ## @param max_bytes: Target byte limit, or `-1` to enforce the cache's configured `max_mb` budget.
-    ## @returns Async task resolving to the number of entries evicted.
+    ##
+    ## @param max_bytes: Target byte limit, or `-1` to enforce the cache's configured `max_mb`
+    ##   budget (default `-1`).
+    ## @returns Async task resolving to the integer number of entries evicted.
+    ## @raises str: When the cache handle is closed.
+    ## @see BlobCache.evict_lru_sync, BlobCache.stats
+    ## @example Enforcing a tight temporary byte limit
+    ## ```kirana
+    ## evicted = await cache.evict_lru(50 * 1024 * 1024)
+    ## print("Evicted:", evicted)
+    ## ```
+    ## @example Running default budget eviction explicitly
+    ## ```kirana
+    ## evicted = await cache.evict_lru()
+    ## ```
     def evict_lru(max_bytes: int = -1):
         self._ensure_open()
         return async _cache_evict_sync(self, max_bytes)
 
-    ## Asynchronously queries current cache entry count and total byte usage.
-    ## @returns Async task resolving to a dictionary with `"count"` and `"bytes"` keys.
+    ## Asynchronously queries current cache entry count and total stored byte usage.
+    ##
+    ## @returns Async task resolving to `{"count": int, "bytes": int}`.
+    ## @raises str: When the cache handle is closed.
+    ## @see BlobCache.stats_sync
+    ## @example Reporting cache usage in a settings dialog
+    ## ```kirana
+    ## st = await cache.stats()
+    ## print("Cached items:", st["count"], "| Total bytes:", st["bytes"])
+    ## ```
     def stats():
         self._ensure_open()
         return async _cache_stats_sync(self)
 
     ## Asynchronously closes the cache handle and releases native resources.
-    ## Marks the handle closed synchronously so subsequent calls cannot race on a freed handle.
+    ##
+    ## Marks `self.closed = true` synchronously before spawning async cleanup so subsequent
+    ## calls fail fast with `"BlobCache: handle is closed"` rather than racing on a freed
+    ## pointer. On file-backed caches, flushes WAL via `SQLITE_CHECKPOINT_TRUNCATE`. Idempotent.
+    ##
     ## @returns Async task resolving to `none`.
+    ## @see BlobCache.close_sync
+    ## @example Deterministic shutdown in a try/finally block
+    ## ```kirana
+    ## cache = await open_blob_cache("thumbs.cache.db", max_mb=256)
+    ## try:
+    ##     print(await cache.stats())
+    ## finally:
+    ##     await cache.close()
+    ## ```
     def close():
         if self.closed:
             return async _cache_noop()
@@ -210,9 +442,31 @@ def _open_cache_sync(path: str, max_mb: int, lib_path: str) -> BlobCache:
     return BlobCache(lib, handle, path, max_mb)
 
 ## Asynchronously opens a persistent SQLite WAL LRU `BlobCache` at `path`.
+##
+## Configures `PRAGMA page_size=8192;` before enabling `journal_mode=WAL` (on file-backed
+## paths), seeds the monotonic LRU tick from `MAX(last_accessed) + 1` so restarts preserve
+## LRU ordering, and pre-compiles its five prepared statements. Values of `max_mb <= 0`
+## default to `512` MiB inside the native core.
+##
 ## @param path: Filesystem path to the cache SQLite database file (or `":memory:"`).
 ## @param max_mb: Maximum on-disk LRU budget in megabytes (default `512`).
-## @param lib_path: Optional explicit path to the native KiranaDB shared library.
+## @param lib_path: Optional explicit path to the native KiranaDB shared library (default `""`).
 ## @returns Async task resolving to an open `BlobCache` instance.
+## @raises str: When the native library cannot be loaded or the cache database cannot be opened.
+## @see BlobCache, kiranadb.open_db
+## @example Opening an on-disk thumbnail cache with a 256 MiB budget
+## ```kirana
+## from kiranadb.blob_cache import open_blob_cache
+##
+## cache = await open_blob_cache("thumbs.cache.db", max_mb=256)
+## await cache.close()
+## ```
+## @example Opening an in-memory BlobCache for unit tests
+## ```kirana
+## from kiranadb.blob_cache import open_blob_cache
+##
+## cache = await open_blob_cache(":memory:", max_mb=64)
+## await cache.close()
+## ```
 def open_blob_cache(path: str, max_mb: int = 512, lib_path: str = ""):
     return async _open_cache_sync(path, max_mb, lib_path)

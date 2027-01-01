@@ -1,9 +1,10 @@
 # kirana: language=en
-## kiranadb.queryset — Pure-async lazy chainable Django-style QuerySet.
+## kiranadb.queryset — Pure-async lazy, immutable, chainable ORM QuerySet.
 ##
 ## Provides immutable query builder methods (`filter`, `where_eq`, `exclude`, `order_by`,
-## `limit`, `offset`, `select`) with strict SQLi allowlist validation and non-blocking
-## async execution terminators (`all`, `values`, `first`, `by_pk`, `count`, `exists`,
+## `limit`, `offset`, `select`) with strict operator and field allowlist validation,
+## wildcard-safe `LIKE` escaping, SQL compilation helpers (`build_where`, `build_select_sql`),
+## and non-blocking async terminators (`all`, `values`, `first`, `by_pk`, `count`, `exists`,
 ## `create`, `bulk_create`, `update`, `bulk_update`, `delete`).
 
 from kiranadb.fields import quote_ident
@@ -39,15 +40,35 @@ def _canonical_sql_op(norm: str) -> str:
     raise "QuerySet invalid binary operator '" + norm + "'"
 
 ## Immutable, lazy, chainable ORM query builder and async executor for a `ModelSpec`.
+##
+## Obtain a base `QuerySet` via `db.objects(Model)`. Every builder method returns a fresh
+## cloned `QuerySet` without mutating the original, so one filtered base query can safely fan
+## out into multiple concurrent async reads (`count()`, `exists()`, `all()`, `values()`).
+##
+## @see kiranadb.Database.objects, kiranadb.model.ModelSpec, kiranadb.model.Record
+## @example Reusing a shared base QuerySet across concurrent WAL reader tasks
+## ```kirana
+## base = db.objects(Photo).where_eq({"album_id": "alb_1", "status": 1})
+## t_count = base.count()
+## t_top = base.order_by("-sharpness").limit(20).all()
+## print("Count:", await t_count, "| Top:", (await t_top).length())
+## ```
 class QuerySet:
-    ## Initializes a `QuerySet` bound to `db` and `spec` with optional query clauses.
+    ## Initializes a `QuerySet` bound to `db` and `spec` with optional accumulated clauses.
+    ##
+    ## Prefer calling `db.objects(Model)` rather than constructing `QuerySet` directly.
+    ##
     ## @param db: Open `Database` instance exposing `.driver`.
-    ## @param spec: `ModelSpec` describing the target table and fields.
-    ## @param wheres: Optional list of filter condition dicts.
-    ## @param orders: Optional list of SQL `ORDER BY` expression strings.
-    ## @param lim: Row limit (`-1` for unlimited, default `-1`).
-    ## @param off: Row offset (default `0`).
-    ## @param select_cols: Optional list of column names to project instead of `*`.
+    ## @param spec: `ModelSpec` describing the target table, primary key, and fields.
+    ## @param wheres: Optional list of normalized filter condition dictionaries.
+    ## @param orders: Optional list of compiled SQL `ORDER BY` fragments.
+    ## @param lim: Maximum row count (`-1` for unlimited, default `-1`).
+    ## @param off: Number of leading rows to skip (default `0`).
+    ## @param select_cols: Optional list of validated column names to project instead of `*`.
+    ## @example Creating a QuerySet via Database.objects
+    ## ```kirana
+    ## qs = db.objects(Photo).filter("status", "=", 1)
+    ## ```
     def __init__(db, spec: ModelSpec, wheres: list = none, orders: list = none,
                  lim: int = -1, off: int = 0, select_cols: list = none):
         self.db = db
@@ -62,10 +83,40 @@ class QuerySet:
         return QuerySet(self.db, self.spec, wheres, orders, lim, off, sel)
 
     ## Returns a cloned `QuerySet` with an added positive `WHERE` predicate.
-    ## @param field: Model field name to filter on (raises if unknown).
-    ## @param op: Allowlisted operator (`"="`, `"!="`, `"<"`, `"<="`, `">"`, `">="`, `"like"`, `"isnull"`, `"in"`, `"contains"`, `"startswith"`).
-    ## @param value: Operand value encoded via the field's `to_db` converter.
+    ##
+    ## Validates `field` against `self.spec.has_field` and validates `op` (trimmed,
+    ## case-insensitive) against the strict operator allowlist. Multiple `filter()` calls are
+    ## combined with SQL `AND`.
+    ##
+    ## @param field: Declared model field name to filter on.
+    ## @param op: Allowlisted operator: `"="`, `"!="`, `"<"`, `"<="`, `">"`, `">="`, `"like"`,
+    ##   `"isnull"`, `"in"`, `"contains"`, or `"startswith"`.
+    ## @param value: Operand value encoded via the field's `to_db` converter (`none` with `"="`
+    ##   or `"!="` emits `IS NULL` / `IS NOT NULL`; empty list with `"in"` emits `1 = 0`).
     ## @returns New `QuerySet` including the filter condition.
+    ## @raises str: When `field` is unknown on the model or `op` is not in the allowlist.
+    ## @see QuerySet.where_eq, QuerySet.exclude
+    ## @example Chaining numeric range and wildcard-safe substring filters
+    ## ```kirana
+    ## matches = await (
+    ##     db.objects(Photo)
+    ##     .filter("sharpness", ">=", 0.85)
+    ##     .filter("path", "contains", "100%_raw\\")
+    ##     .all()
+    ## )
+    ## ```
+    ## @example Filtering by membership list and NULL checks
+    ## ```kirana
+    ## orphans = await db.objects(Photo).filter("album_id", "isnull", true).all()
+    ## subset = await db.objects(Photo).filter("id", "in", ["p1", "p2"]).all()
+    ## ```
+    ## @example Rejecting an invalid or injected operator eagerly
+    ## ```kirana
+    ## try:
+    ##     db.objects(Photo).filter("status", "= 1 OR 1=1 --", 0)
+    ## except err:
+    ##     print(err) # "QuerySet invalid operator ..."
+    ## ```
     def filter(field: str, op: str, value) -> QuerySet:
         if not self.spec.has_field(field):
             raise "QuerySet unknown field '" + field + "' on '" + self.spec.table + "'"
@@ -74,9 +125,18 @@ class QuerySet:
         w.append({"field": field, "op": norm_op, "val": value, "neg": false})
         return self._clone(w, _copy_list(self.orders), self.limit_val, self.offset_val, _copy_list(self.select_cols))
 
-    ## Returns a cloned `QuerySet` chaining equality (`"="`) filters for all entries in `pairs`.
-    ## @param pairs: Dictionary mapping model field names to required values.
+    ## Returns a cloned `QuerySet` chaining equality (`"="`) filters for every entry in `pairs`.
+    ##
+    ## Equivalent to calling `.filter(k, "=", pairs[k])` for each key in `pairs`.
+    ##
+    ## @param pairs: Dictionary mapping declared model field names to required values.
     ## @returns New `QuerySet` with all equality predicates applied.
+    ## @raises str: When any key in `pairs` is not a declared field on `self.spec`.
+    ## @see QuerySet.filter
+    ## @example Filtering by multiple exact column values at once
+    ## ```kirana
+    ## starred = await db.objects(Photo).where_eq({"album_id": "alb_1", "favorite": true}).all()
+    ## ```
     def where_eq(pairs: dict) -> QuerySet:
         qs = self
         for k in pairs.keys():
@@ -84,10 +144,24 @@ class QuerySet:
         return qs
 
     ## Returns a cloned `QuerySet` with an added negated (`NOT (...)`) `WHERE` predicate.
-    ## @param field: Model field name to filter on (raises if unknown).
-    ## @param op: Allowlisted operator (`"="`, `"!="`, `"<"`, `"<="`, `">"`, `">="`, `"like"`, `"isnull"`, `"in"`, `"contains"`, `"startswith"`).
+    ##
+    ## Applies the exact same field and operator allowlist validation as `filter()`.
+    ##
+    ## @param field: Declared model field name to test.
+    ## @param op: Allowlisted operator (`"="`, `"!="`, `"<"`, `"<="`, `">"`, `">="`, `"like"`,
+    ##   `"isnull"`, `"in"`, `"contains"`, or `"startswith"`).
     ## @param value: Operand value encoded via the field's `to_db` converter.
     ## @returns New `QuerySet` including the negated condition.
+    ## @raises str: When `field` is unknown or `op` is not in the allowlist.
+    ## @see QuerySet.filter
+    ## @example Excluding rejected photos from a review queue
+    ## ```kirana
+    ## active = await db.objects(Photo).exclude("status", "=", 2).all()
+    ## ```
+    ## @example Excluding a list of IDs
+    ## ```kirana
+    ## rest = await db.objects(Photo).exclude("id", "in", ["p1", "p2"]).all()
+    ## ```
     def exclude(field: str, op: str, value) -> QuerySet:
         if not self.spec.has_field(field):
             raise "QuerySet unknown field '" + field + "' on '" + self.spec.table + "'"
@@ -97,8 +171,24 @@ class QuerySet:
         return self._clone(w, _copy_list(self.orders), self.limit_val, self.offset_val, _copy_list(self.select_cols))
 
     ## Returns a cloned `QuerySet` with an appended `ORDER BY` clause.
-    ## @param field_spec: Model field name for ascending order, or `"-field"` for descending order (raises if unknown).
+    ##
+    ## Prefix the field name with `"-"` for descending (`DESC`) order; otherwise ascending
+    ## (`ASC`) is used. Multiple `order_by()` calls append secondary sort keys in call order.
+    ##
+    ## @param field_spec: Declared field name (ascending) or `"-field"` (descending).
     ## @returns New `QuerySet` with the ordering appended.
+    ## @raises str: When the referenced field name is not declared on `self.spec`.
+    ## @see QuerySet.limit, QuerySet.offset
+    ## @example Multi-column sorting (starred first, then sharpest, then ID)
+    ## ```kirana
+    ## ranked = await (
+    ##     db.objects(Photo)
+    ##     .order_by("-favorite")
+    ##     .order_by("-sharpness")
+    ##     .order_by("id")
+    ##     .all()
+    ## )
+    ## ```
     def order_by(field_spec: str) -> QuerySet:
         desc = false
         fname = field_spec
@@ -111,21 +201,56 @@ class QuerySet:
         o.append(quote_ident(fname) + " " + ("DESC" if desc else "ASC"))
         return self._clone(_copy_list(self.wheres), o, self.limit_val, self.offset_val, _copy_list(self.select_cols))
 
-    ## Returns a cloned `QuerySet` capped to at most `n` returned rows.
-    ## @param n: Maximum number of rows (`LIMIT n`).
-    ## @returns New `QuerySet` with the updated limit.
+    ## Returns a cloned `QuerySet` capped to at most `n` returned rows (`LIMIT n`).
+    ##
+    ## @param n: Maximum number of rows to return (`0` returns an empty result set; `-1` removes
+    ##   the limit).
+    ## @returns New `QuerySet` with the updated row limit.
+    ## @see QuerySet.offset, QuerySet.first
+    ## @example Fetching the top 25 sharpest images
+    ## ```kirana
+    ## top25 = await db.objects(Photo).order_by("-sharpness").limit(25).all()
+    ## ```
     def limit(n: int) -> QuerySet:
         return self._clone(_copy_list(self.wheres), _copy_list(self.orders), n, self.offset_val, _copy_list(self.select_cols))
 
-    ## Returns a cloned `QuerySet` skipping the first `n` matching rows.
-    ## @param n: Number of rows to skip (`OFFSET n`).
-    ## @returns New `QuerySet` with the updated offset.
+    ## Returns a cloned `QuerySet` skipping the first `n` matching rows (`OFFSET n`).
+    ##
+    ## When `offset(n)` is used without an explicit `limit()`, SQLite requires `LIMIT -1`
+    ## before `OFFSET`, which `build_select_sql()` emits automatically. For large tables, prefer
+    ## keyset pagination (`filter("id", ">", last_id).limit(page_size)`) over deep offsets.
+    ##
+    ## @param n: Number of leading matching rows to skip.
+    ## @returns New `QuerySet` with the updated row offset.
+    ## @see QuerySet.limit
+    ## @example Fetching page 3 with a page size of 20
+    ## ```kirana
+    ## page3 = await db.objects(Photo).order_by("id").limit(20).offset(40).all()
+    ## ```
     def offset(n: int) -> QuerySet:
         return self._clone(_copy_list(self.wheres), _copy_list(self.orders), self.limit_val, n, _copy_list(self.select_cols))
 
-    ## Returns a cloned `QuerySet` projecting only the specified validated model column names.
-    ## @param cols: List of model field names to include in the `SELECT` list (raises on unknown fields).
+    ## Returns a cloned `QuerySet` projecting only the specified validated model columns.
+    ##
+    ## Validates every column name against `self.spec.has_field` to prevent SQL injection. Pair
+    ## with `.values()` to skip fetching large `JsonField` or `BlobField` columns and avoid
+    ## filling synthetic defaults for unselected fields.
+    ##
+    ## @param cols: List of declared model field names to project in the `SELECT` list.
     ## @returns New `QuerySet` with the column projection applied.
+    ## @raises str: When any entry in `cols` is not declared on `self.spec`.
+    ## @see QuerySet.values
+    ## @example Projecting lean grid columns for fast UI rendering
+    ## ```kirana
+    ## rows = await db.objects(Photo).select(["id", "path", "favorite"]).values()
+    ## ```
+    ## @example Rejecting an undeclared column name in select()
+    ## ```kirana
+    ## try:
+    ##     db.objects(Photo).select(["id", "path; DROP TABLE photos--"])
+    ## except err:
+    ##     print(err) # "QuerySet select unknown field ..."
+    ## ```
     def select(cols: list) -> QuerySet:
         validated = []
         for c in cols:
@@ -135,7 +260,18 @@ class QuerySet:
         return self._clone(_copy_list(self.wheres), _copy_list(self.orders), self.limit_val, self.offset_val, validated)
 
     ## Compiles all accumulated filter predicates into a parameterized SQL `WHERE` clause.
-    ## @returns Dictionary containing `"sql"` (`" WHERE ..."` or `""`) and `"params"` (bound parameter list).
+    ##
+    ## Does not touch SQLite. Useful for inspecting generated predicates or passing the clause
+    ## into custom diagnostic queries.
+    ##
+    ## @returns Dictionary `{"sql": str, "params": list}` where `"sql"` is `""` (no filters)
+    ##   or `" WHERE ..."` and `"params"` holds the encoded `?` bind values.
+    ## @see QuerySet.build_select_sql
+    ## @example Inspecting compiled WHERE SQL and bound parameters
+    ## ```kirana
+    ## w = db.objects(Photo).filter("status", "=", 1).filter("album_id", "isnull", false).build_where()
+    ## print(w["sql"], w["params"])
+    ## ```
     def build_where() -> dict:
         if self.wheres.length() == 0:
             return {"sql": "", "params": []}
@@ -178,7 +314,20 @@ class QuerySet:
         return {"sql": " WHERE " + " AND ".join(clauses), "params": params}
 
     ## Compiles the complete parameterized `SELECT` SQL query for this `QuerySet`.
-    ## @returns Dictionary containing `"sql"` (terminated SQL string) and `"params"` (bound parameter list).
+    ##
+    ## Does not execute SQL. Ideal for profiling queries with `EXPLAIN QUERY PLAN`.
+    ##
+    ## @returns Dictionary `{"sql": str, "params": list}` containing the terminated `SELECT`
+    ##   statement and its ordered `?` bind parameters.
+    ## @see QuerySet.build_where
+    ## @example Profiling a QuerySet with EXPLAIN QUERY PLAN
+    ## ```kirana
+    ## qs = db.objects(Photo).where_eq({"album_id": "alb_1", "status": 1}).order_by("-sharpness")
+    ## built = qs.build_select_sql()
+    ## plan = await db.query("EXPLAIN QUERY PLAN " + built["sql"], built["params"])
+    ## for row in plan:
+    ##     print(row["detail"])
+    ## ```
     def build_select_sql() -> dict:
         cols_sql = "*"
         if self.select_cols.length() > 0:
@@ -200,65 +349,204 @@ class QuerySet:
 
     # --- Pure-Async Terminators ---
 
-    ## Asynchronously executes the query and returns all matching rows as hydrated `Record` instances.
-    ## @returns Async task resolving to a `list` of `Record` objects.
+    ## Asynchronously executes the query and returns all matching rows as hydrated `Record`s.
+    ##
+    ## Routes to the WAL reader pool automatically unless called through a `db.atomic()` handle.
+    ##
+    ## @returns Async task resolving to a `list[Record]` (empty list when no rows match).
+    ## @raises str: On closed handle or SQLite query error.
+    ## @see QuerySet.values, QuerySet.first
+    ## @example Fetching ordered Record instances
+    ## ```kirana
+    ## keepers = await db.objects(Photo).filter("status", "=", 1).order_by("-sharpness").all()
+    ## for rec in keepers:
+    ##     print(rec.pk(), rec.get("path"))
+    ## ```
     def all():
         return async _qs_all_sync(self)
 
-    ## Asynchronously executes the query and returns all matching rows as plain dictionaries.
-    ## When `.select(cols)` is used, only the selected columns are returned without fake defaults.
-    ## @returns Async task resolving to a `list` of field dictionaries.
+    ## Asynchronously executes the query and returns matching rows as decoded dictionaries.
+    ##
+    ## When `.select(cols)` is active, decodes only the projected columns (`only_present=true`)
+    ## without synthesizing defaults for omitted fields.
+    ##
+    ## @returns Async task resolving to a `list[dict]`.
+    ## @raises str: On closed handle or SQLite query error.
+    ## @see QuerySet.select, QuerySet.all
+    ## @example Reading lean projected dictionaries for a list view
+    ## ```kirana
+    ## rows = await db.objects(Photo).filter("status", "=", 1).select(["id", "favorite"]).values()
+    ## # Each dict contains only "id" and decoded boolean "favorite"
+    ## ```
     def values():
         return async _qs_values_sync(self)
 
-    ## Asynchronously executes the query with `LIMIT 1` and returns the first matching record.
+    ## Asynchronously executes the query with `LIMIT 1` and returns the first matching `Record`.
+    ##
     ## @returns Async task resolving to a `Record`, or `none` if no rows match.
+    ## @raises str: On closed handle or SQLite query error.
+    ## @see QuerySet.by_pk, QuerySet.all
+    ## @example Fetching the sharpest photo in an album or handling empty results
+    ## ```kirana
+    ## top = await db.objects(Photo).filter("album_id", "=", "alb_1").order_by("-sharpness").first()
+    ## if top != none:
+    ##     print("Best shot:", top.get("path"))
+    ## ```
     def first():
         return async _qs_first_sync(self)
 
-    ## Asynchronously fetches a single record matching primary key `pk_val`.
+    ## Asynchronously fetches a single `Record` matching primary key `pk_val`.
+    ##
+    ## Filters on `self.spec.pk_name = pk_val` on top of any existing predicates on this
+    ## `QuerySet`. Raises `"DoesNotExist: <table> pk=<val>"` if no matching row exists.
+    ##
     ## @param pk_val: Primary key value to look up.
-    ## @returns Async task resolving to the matching `Record` (raises `"DoesNotExist"` if not found).
+    ## @returns Async task resolving to the matching `Record`.
+    ## @raises str: `"DoesNotExist: ..."` if not found, or on closed handle / SQLite error.
+    ## @see QuerySet.first
+    ## @example Loading a record by primary key and handling DoesNotExist
+    ## ```kirana
+    ## try:
+    ##     rec = await db.objects(Photo).by_pk("p1")
+    ##     print(rec.get("path"))
+    ## except err:
+    ##     if str(err).find("DoesNotExist") >= 0:
+    ##         print("Photo not found")
+    ##     else:
+    ##         raise err
+    ## ```
     def by_pk(pk_val):
         return async _qs_get_sync(self, pk_val)
 
-    ## Asynchronously counts the total number of rows matching the current `WHERE` filters.
-    ## @returns Async task resolving to the integer row count.
+    ## Asynchronously counts rows matching the current `WHERE` filters via `SELECT COUNT(*)`.
+    ##
+    ## Ignores `limit`, `offset`, `order_by`, and `select` clauses.
+    ##
+    ## @returns Async task resolving to the integer count of matching rows.
+    ## @raises str: On closed handle or SQLite query error.
+    ## @see QuerySet.exists
+    ## @example Counting total and filtered rows concurrently
+    ## ```kirana
+    ## t_all = db.objects(Photo).count()
+    ## t_orphans = db.objects(Photo).filter("album_id", "isnull", true).count()
+    ## print("Total:", await t_all, "| Orphans:", await t_orphans)
+    ## ```
     def count():
         return async _qs_count_sync(self)
 
-    ## Asynchronously checks whether at least one row matches via a fast `SELECT 1 ... LIMIT 1`.
-    ## @returns Async task resolving to `true` if any row matches, otherwise `false`.
+    ## Asynchronously checks whether at least one row matches via `SELECT 1 ... LIMIT 1`.
+    ##
+    ## Faster than `count() > 0` on large tables because SQLite stops at the first matching row.
+    ##
+    ## @returns Async task resolving to `true` if at least one row matches, otherwise `false`.
+    ## @raises str: On closed handle or SQLite query error.
+    ## @see QuerySet.count
+    ## @example Checking existence before running a heavier query
+    ## ```kirana
+    ## if await db.objects(Photo).where_eq({"favorite": true}).exists():
+    ##     print("Album has favorites")
+    ## ```
     def exists():
         return async _qs_exists_sync(self)
 
     ## Asynchronously inserts a new record into the table using `data` and model defaults.
-    ## @param data: Dictionary of field names to values for the new row.
-    ## @returns Async task resolving to the newly created `Record` (with generated integer PK populated).
+    ##
+    ## Validates required fields via `ModelSpec.prepare_insert`, applies defaults, inserts on
+    ## the writer connection, and populates `pk()` from `last_rowid` when an `INTEGER` primary
+    ## key is omitted.
+    ##
+    ## @param data: Dictionary mapping field names to values for the new row.
+    ## @returns Async task resolving to the newly created `Record`.
+    ## @raises str: On missing required fields, closed handle, or SQLite constraint violations.
+    ## @see QuerySet.bulk_create, kiranadb.model.Record.save
+    ## @example Creating a record with defaults and an auto-assigned integer PK
+    ## ```kirana
+    ## item = await db.objects(Item).create({"code": "A1", "label": "Sample"})
+    ## print("Assigned PK:", item.pk(), "| Active:", item.get("active"))
+    ## ```
+    ## @example Handling a UNIQUE constraint violation on create
+    ## ```kirana
+    ## try:
+    ##     await db.objects(Item).create({"code": "A1"})
+    ## except err:
+    ##     if str(err).find("UNIQUE constraint failed") >= 0:
+    ##         existing = await db.objects(Item).filter("code", "=", "A1").first()
+    ## ```
     def create(data: dict):
         return async _qs_create_sync(self, data)
 
     ## Asynchronously validates and inserts multiple rows in a single batched transaction.
+    ##
+    ## Validates every row with `ModelSpec.prepare_insert` before writing, computes the union of
+    ## insertable columns across all rows in model field order (so sparse dicts with optional
+    ## fields work cleanly), and executes all inserts via `execute_many_sync` in one atomic
+    ## `TxHandle` transaction. Returns `0` immediately if `rows` is empty.
+    ##
     ## @param rows: List of field-value dictionaries to insert.
-    ## @returns Async task resolving to the integer number of inserted rows (`0` if `rows` is empty).
+    ## @returns Async task resolving to the integer number of inserted rows.
+    ## @raises str: If any row misses a required field or triggers a SQLite constraint error
+    ##   (rolls back the entire batch).
+    ## @see QuerySet.create, QuerySet.bulk_update
+    ## @example Inserting heterogeneous rows with optional fields in one transaction
+    ## ```kirana
+    ## added = await db.objects(Item).bulk_create([
+    ##     {"code": "B1", "label": "first"},
+    ##     {"code": "B2", "label": "second", "note": "extra-note"}
+    ## ])
+    ## print("Inserted:", added) # 2
+    ## ```
+    ## @example Empty list returns 0 without opening a transaction
+    ## ```kirana
+    ## assert_eq(await db.objects(Item).bulk_create([]), 0)
+    ## ```
     def bulk_create(rows: list):
         return async _qs_bulk_create_sync(self, rows)
 
-    ## Asynchronously updates all rows matching the current `WHERE` filters with values from `patch`.
-    ## @param patch: Dictionary mapping model field names to new values (raises on unknown fields).
-    ## @returns Async task resolving to the integer number of updated rows (`0` if `patch` is empty).
+    ## Asynchronously updates all rows matching the current `WHERE` filters with `patch`.
+    ##
+    ## Validates every key in `patch` against `self.spec.has_field` and encodes values via
+    ## `field.to_db`. Returns `0` immediately without touching SQLite when `patch` is empty.
+    ##
+    ## @param patch: Dictionary mapping declared model field names to new values.
+    ## @returns Async task resolving to the integer number of updated rows (`changes`).
+    ## @raises str: On unknown field in `patch`, closed handle, or SQLite constraint violation.
+    ## @warning Calling `.update(patch)` without `.filter(...)` updates every row in the table.
+    ## @see QuerySet.bulk_update, kiranadb.model.Record.save
+    ## @example Updating a filtered subset of rows
+    ## ```kirana
+    ## changed = await db.objects(Photo).filter("album_id", "=", "alb_1").update({"status": 1})
+    ## ```
     def update(patch: dict):
         return async _qs_update_sync(self, patch)
 
     ## Asynchronously applies `patch` to all rows whose primary key is in `pks`.
+    ##
+    ## Adds `filter(spec.pk_name, "in", pks)` on top of any existing filters on this `QuerySet`.
+    ## Returns `0` immediately if `pks` is empty.
+    ##
     ## @param pks: List of primary key values to update.
-    ## @param patch: Dictionary mapping model field names to new values.
-    ## @returns Async task resolving to the integer number of updated rows (`0` if `pks` is empty).
+    ## @param patch: Dictionary mapping declared model field names to new values.
+    ## @returns Async task resolving to the integer number of updated rows.
+    ## @raises str: On unknown field in `patch`, closed handle, or SQLite constraint violation.
+    ## @see QuerySet.update, QuerySet.bulk_create
+    ## @example Marking a selected batch of photo IDs as approved
+    ## ```kirana
+    ## changed = await db.objects(Photo).bulk_update(["p2", "p3"], {"status": 1, "favorite": true})
+    ## ```
     def bulk_update(pks: list, patch: dict):
         return async _qs_bulk_update_sync(self, pks, patch)
 
     ## Asynchronously deletes all rows matching the current `WHERE` filters.
-    ## @returns Async task resolving to the integer number of deleted rows.
+    ##
+    ## @returns Async task resolving to the integer number of deleted rows (`changes`).
+    ## @raises str: On closed handle or `FOREIGN KEY` `RESTRICT` violation.
+    ## @warning Calling `.delete()` on an unfiltered `QuerySet` deletes every row in the table.
+    ## @see kiranadb.model.Record.delete, QuerySet.update
+    ## @example Deleting rejected photos matching a filter
+    ## ```kirana
+    ## removed = await db.objects(Photo).filter("status", "=", 2).delete()
+    ## print("Purged:", removed)
+    ## ```
     def delete():
         return async _qs_delete_sync(self)
 

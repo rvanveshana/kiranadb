@@ -1,17 +1,58 @@
 # kirana: language=en
-## kiranadb.model — ModelSpec schema definition and ORM Record instances.
+## kiranadb.model — Declarative ModelSpec schema definitions and active-record Record entities.
 ##
-## Defines `ModelSpec` for table DDL, index specs, row hydration, and insert validation,
-## along with `Record` instances supporting active-record `save` and `delete`.
+## Defines `ModelSpec` for table DDL generation, index specification, row decoding/hydration,
+## and insert validation, together with `Record` instances supporting in-memory field access
+## and async `save`/`delete` persistence. Schemas are plain data for full VM and Native AOT
+## parity without runtime reflection.
 
 from kiranadb.fields import Field, quote_ident
 
 ## Schema descriptor for a KiranaDB ORM table, its fields, primary key, and indexes.
+##
+## Constructed via `define_model(table, fields, composite_indexes)`. Acts as the single source
+## of truth for DDL generation (`create_table_sql`, `index_specs`), schema migrations
+## (`auto_migrate`), insert validation (`prepare_insert`), and row decoding (`decode_row`,
+## `hydrate`).
+##
+## @see define_model, Record, kiranadb.queryset.QuerySet
+## @example Defining a model with composite indexes and inspecting generated DDL
+## ```kirana
+## from kiranadb import define_model, TextField, IntField, FloatField
+##
+## Photo = define_model(
+##     "photos",
+##     {
+##         "id": TextField(primary_key=true),
+##         "status": IntField(default=0),
+##         "sharpness": FloatField(default=0.0)
+##     },
+##     composite_indexes=[["status", "sharpness"]]
+## )
+## print(Photo.pk_name)            # "id"
+## print(Photo.create_table_sql()) # CREATE TABLE IF NOT EXISTS "photos" (...)
+## ```
 class ModelSpec:
     ## Initializes a `ModelSpec` for `table` with typed `fields` and optional composite indexes.
+    ##
+    ## Scans `fields` in declaration order and assigns `self.pk_name` to the first field with
+    ## `primary_key == true` (falling back to `"id"` if none is marked).
+    ##
     ## @param table: SQLite table name.
     ## @param fields: Dictionary mapping column names to `Field` descriptors.
-    ## @param composite_indexes: Optional list of column-name lists defining multi-column indexes.
+    ## @param composite_indexes: Optional list of column-name lists defining multi-column
+    ##   secondary indexes (for example `[["album_id", "status"]]`).
+    ## @example Creating a ModelSpec directly with composite indexes
+    ## ```kirana
+    ## from kiranadb.model import ModelSpec
+    ## from kiranadb.fields import IntField, TextField
+    ##
+    ## Job = ModelSpec(
+    ##     "jobs",
+    ##     {"id": IntField(primary_key=true), "state": TextField(default="queued")},
+    ##     [["state", "id"]]
+    ## )
+    ## ```
     def __init__(table: str, fields: dict, composite_indexes: list = none):
         self.table = table
         self.fields = fields
@@ -25,20 +66,55 @@ class ModelSpec:
                 break
 
     ## Returns the `Field` descriptor registered for column `name`.
+    ##
+    ## Assumes `name` is present in `self.fields`; call `has_field(name)` first when handling
+    ## dynamic or untrusted column names.
+    ##
     ## @param name: Column name defined on this model.
     ## @returns Corresponding `Field` instance.
+    ## @see ModelSpec.has_field
+    ## @example Inspecting a field descriptor on a model
+    ## ```kirana
+    ## f = Photo.field("sharpness")
+    ## print(f.sql_type(), f.default)
+    ## ```
     def field(name: str) -> Field:
         return self.fields[name]
 
     ## Checks whether `name` is a declared column on this model.
+    ##
+    ## Used by `QuerySet` and `Record.set` to reject undeclared column names before building
+    ## SQL statements.
+    ##
     ## @param name: Column name to check.
     ## @returns `true` if `name` exists in `self.fields`, otherwise `false`.
+    ## @see ModelSpec.field
+    ## @example Checking field membership before dynamic filtering
+    ## ```kirana
+    ## if Photo.has_field(user_sort_col):
+    ##     qs = db.objects(Photo).order_by(user_sort_col)
+    ## ```
     def has_field(name: str) -> bool:
         return self.fields.contains(name)
 
     ## Generates the `CREATE TABLE IF NOT EXISTS` SQL DDL statement for this model.
-    ## @param table_override: Optional alternate table name (e.g., temporary table during rebuilds).
-    ## @returns Complete SQLite `CREATE TABLE` DDL string.
+    ##
+    ## Quotes the table name and every column definition via `quote_ident` and `Field.column_ddl`.
+    ## Pass `table_override` to emit DDL for a shadow table during schema rebuilds without
+    ## mutating `self.table`.
+    ##
+    ## @param table_override: Optional alternate table name (default `""` uses `self.table`).
+    ## @returns Complete SQLite `CREATE TABLE IF NOT EXISTS ...;` DDL string.
+    ## @see kiranadb.fields.Field.column_ddl
+    ## @example Generating DDL for the model's table
+    ## ```kirana
+    ## ddl = Photo.create_table_sql()
+    ## print(ddl)
+    ## ```
+    ## @example Generating DDL for a temporary shadow table during rebuild
+    ## ```kirana
+    ## shadow_ddl = Photo.create_table_sql("__kdb_tmp_photos")
+    ## ```
     def create_table_sql(table_override: str = "") -> str:
         tbl = table_override if table_override != "" else self.table
         defs = []
@@ -48,7 +124,19 @@ class ModelSpec:
         return "CREATE TABLE IF NOT EXISTS " + quote_ident(tbl) + " (" + ", ".join(defs) + ");"
 
     ## Builds secondary single-column and composite index specifications for this model.
-    ## @returns List of index spec dictionaries containing `"name"`, `"columns"`, and `"unique"` keys.
+    ##
+    ## Emits an index spec named `idx_<table>_<col>` for each field where `index=true` and
+    ## neither `primary_key` nor `unique` is set (preventing duplicate indexes on keys SQLite
+    ## already indexes), followed by `idx_<table>_<c1>_<c2>...` for each entry in
+    ## `self.composite_indexes`.
+    ##
+    ## @returns List of index spec dicts containing `"name"`, `"columns"`, and `"unique"` keys.
+    ## @see kiranadb.migrator.plan_migrations
+    ## @example Listing all secondary indexes planned for a model
+    ## ```kirana
+    ## for spec in Photo.index_specs():
+    ##     print(spec["name"], "->", spec["columns"])
+    ## ```
     def index_specs() -> list:
         out = []
         for name in self.field_names:
@@ -61,10 +149,27 @@ class ModelSpec:
             out.append({"name": idx_name, "columns": cols, "unique": false})
         return out
 
-    ## Decodes a raw SQLite row dictionary via field `from_db` converters.
-    ## @param row: Dictionary mapping column names to raw values returned by the driver.
-    ## @param only_present: When `true`, decode only columns present in `row` without filling defaults.
-    ## @returns Decoded dictionary of field values.
+    ## Decodes a raw SQLite row dictionary via each field's `from_db` converter.
+    ##
+    ## When `only_present` is `false` (default), iterates over every declared field on the model
+    ## and fills missing keys with `field.default`. When `only_present` is `true` (used by
+    ## `QuerySet.select(cols).values()`), decodes only the keys actually present in `row` so
+    ## partial projections never fabricate fake defaults for unselected columns.
+    ##
+    ## @param row: Dictionary mapping column names to raw values returned by `SqliteDriver`.
+    ## @param only_present: Decode only keys present in `row` when `true` (default `false`).
+    ## @returns Decoded dictionary of Kirana field values.
+    ## @see ModelSpec.hydrate, kiranadb.queryset.QuerySet.values
+    ## @example Decoding a full row with defaults filled
+    ## ```kirana
+    ## decoded = Photo.decode_row({"id": "p1", "starred": 1, "edits": "{\"iso\":400}"})
+    ## # decoded["starred"] == true, decoded["edits"]["iso"] == 400
+    ## ```
+    ## @example Decoding a partial projection without synthetic defaults
+    ## ```kirana
+    ## partial = Photo.decode_row({"id": "p1", "starred": 1}, true)
+    ## # Only "id" and "starred" exist in partial
+    ## ```
     def decode_row(row: dict, only_present: bool = false) -> dict:
         data = {}
         if only_present:
@@ -81,15 +186,46 @@ class ModelSpec:
                 data[name] = self.fields[name].default
         return data
 
-    ## Hydrates a raw SQLite row dictionary into a typed `Record` using field `from_db` converters.
-    ## @param row: Dictionary mapping column names to raw values returned by the driver.
-    ## @returns Hydrated `Record` bound to this `ModelSpec`.
+    ## Hydrates a raw SQLite row dictionary into a typed `Record` using `decode_row`.
+    ##
+    ## @param row: Dictionary mapping column names to raw values returned by `SqliteDriver`.
+    ## @returns Hydrated `Record` instance bound to this `ModelSpec`.
+    ## @see ModelSpec.decode_row, Record
+    ## @example Hydrating a raw query row into an active Record
+    ## ```kirana
+    ## raw = await db.fetch_one('SELECT * FROM "photos" WHERE "id" = ?;', ["p1"])
+    ## if raw != none:
+    ##     rec = Photo.hydrate(raw)
+    ##     print(rec.pk(), rec.get("starred"))
+    ## ```
     def hydrate(row: dict) -> Record:
         return Record(self, self.decode_row(row, false))
 
-    ## Validates and encodes field values from `data` for an `INSERT` statement.
-    ## @param data: Dictionary of column names to Kirana values to insert.
-    ## @returns Dictionary with `"cols"` (column name list) and `"vals"` (SQLite-encoded parameter list).
+    ## Validates and encodes field values from `data` for a SQL `INSERT` statement.
+    ##
+    ## For each declared field in `self.field_names`:
+    ## - If present in `data`, encodes `data[name]` via `field.to_db`.
+    ## - Else if it is an `INTEGER` primary key, omits it so SQLite auto-assigns a rowid.
+    ## - Else if `field.has_default`, supplies `field.to_db(field.default)`.
+    ## - Else if `field.nullable`, supplies `none` (`NULL`).
+    ## - Otherwise raises a required-field validation error.
+    ##
+    ## @param data: Dictionary mapping column names to Kirana values to insert.
+    ## @returns Dictionary containing `"cols"` (`list[str]`) and `"vals"` (encoded bind list).
+    ## @raises str: When a required non-nullable field without a default is missing from `data`.
+    ## @see kiranadb.queryset.QuerySet.create, kiranadb.queryset.QuerySet.bulk_create
+    ## @example Validating a row with defaults and omitted integer primary key
+    ## ```kirana
+    ## prep = Job.prepare_insert({"external_code": 10042, "title": "Render proxy"})
+    ## # prep["cols"] omits "id" and includes defaulted "priority"
+    ## ```
+    ## @example Catching a missing required field before touching SQLite
+    ## ```kirana
+    ## try:
+    ##     Job.prepare_insert({"title": "Missing external_code"})
+    ## except err:
+    ##     print(err) # "KiranaDB missing required field 'external_code' on model 'jobs'"
+    ## ```
     def prepare_insert(data: dict) -> dict:
         cols = []
         vals = []
@@ -111,27 +247,77 @@ class ModelSpec:
         return {"cols": cols, "vals": vals}
 
 ## Active-record ORM entity holding typed field data bound to a `ModelSpec`.
+##
+## Returned by `QuerySet.all()`, `first()`, `by_pk()`, and `create()`, or instantiated directly
+## as `Record(Model, data)` before calling `await rec.save(db)`.
+##
+## @see ModelSpec, kiranadb.queryset.QuerySet
+## @example Loading, mutating, and persisting an existing Record
+## ```kirana
+## rec = await db.objects(Photo).by_pk("p1")
+## rec.set("status", 1).set("starred", true)
+## await rec.save(db)
+## ```
+## @example Creating and saving a new Record on a PK-only table
+## ```kirana
+## from kiranadb.model import Record
+##
+## tag = Record(Tag, {"id": "featured"})
+## await tag.save(db)
+## ```
 class Record:
     ## Initializes a `Record` with its schema `spec` and field value dictionary `data`.
-    ## @param spec: `ModelSpec` describing this record's table and fields.
+    ##
+    ## @param spec: `ModelSpec` describing this record's table, primary key, and fields.
     ## @param data: Dictionary mapping field names to decoded Kirana values.
+    ## @example Instantiating a new Record in memory
+    ## ```kirana
+    ## from kiranadb.model import Record
+    ##
+    ## rec = Record(Photo, {"id": "p9", "filename": "IMG_0009.CR3", "status": 0})
+    ## ```
     def __init__(spec: ModelSpec, data: dict):
         self.spec = spec
         self.data = data
 
-    ## Retrieves the value of field `name`, returning `fallback` if not present.
+    ## Retrieves the value of field `name`, returning `fallback` if absent from `self.data`.
+    ##
     ## @param name: Field name to read.
-    ## @param fallback: Value returned when `name` is absent from `self.data` (default `none`).
+    ## @param fallback: Value returned when `name` is not present in `self.data` (default `none`).
     ## @returns Stored field value or `fallback`.
+    ## @see Record.set, Record.to_dict
+    ## @example Reading a stored field with a fallback value
+    ## ```kirana
+    ## label = rec.get("label", "untitled")
+    ## edits = rec.get("edits", {})
+    ## ```
     def get(name: str, fallback = none):
         if self.data.contains(name):
             return self.data[name]
         return fallback
 
     ## Updates field `name` in memory after verifying it exists on `self.spec`.
-    ## @param name: Field name to set (raises if unknown on the model).
-    ## @param value: New field value.
+    ##
+    ## Does not write to SQLite until `await rec.save(db)` is called. Returns `self` so
+    ## multiple field updates can be chained cleanly.
+    ##
+    ## @param name: Declared model field name to update.
+    ## @param value: New Kirana value for `name`.
     ## @returns This `Record` instance (`self`) for method chaining.
+    ## @raises str: When `name` is not declared on `self.spec`.
+    ## @see Record.save, Record.get
+    ## @example Chaining multiple in-memory field updates
+    ## ```kirana
+    ## rec.set("status", 1).set("rating", 5).set("starred", true)
+    ## await rec.save(db)
+    ## ```
+    ## @example Catching an unknown field typo immediately
+    ## ```kirana
+    ## try:
+    ##     rec.set("nonexistent_col", 123)
+    ## except err:
+    ##     print(err) # "Unknown field 'nonexistent_col' on model 'photos'"
+    ## ```
     def set(name: str, value):
         if not self.spec.has_field(name):
             raise "Unknown field '" + name + "' on model '" + self.spec.table + "'"
@@ -139,12 +325,29 @@ class Record:
         return self
 
     ## Returns this record's current primary key value.
-    ## @returns Value of `self.spec.pk_name`, or `none` if unset.
+    ##
+    ## Looks up `self.spec.pk_name` inside `self.data`.
+    ##
+    ## @returns Primary key value, or `none` if unset (for example before inserting an
+    ##   auto-assigned integer PK).
+    ## @example Reading a record's primary key after creation
+    ## ```kirana
+    ## job = await db.objects(Job).create({"external_code": 7, "title": "Export"})
+    ## print("Assigned PK:", job.pk())
+    ## ```
     def pk():
         return self.data.get(self.spec.pk_name)
 
     ## Returns a shallow dictionary copy of this record's field values.
-    ## @returns New `dict` containing all keys and values from `self.data`.
+    ##
+    ## Mutating top-level keys on the returned dictionary does not affect `self.data`.
+    ##
+    ## @returns New `dict` containing all key-value pairs from `self.data`.
+    ## @example Serializing a Record to a plain dictionary
+    ## ```kirana
+    ## payload = rec.to_dict()
+    ## payload["computed"] = true
+    ## ```
     def to_dict() -> dict:
         out = {}
         for k in self.data.keys():
@@ -152,14 +355,57 @@ class Record:
         return out
 
     ## Asynchronously persists this record to `db` via `UPDATE` (if existing PK) or `INSERT`.
+    ##
+    ## When `rec.pk() != none`, attempts an `UPDATE` of all non-PK fields present in `self.data`
+    ## (or an existence check `SELECT 1 ... LIMIT 1` for PK-only tables with no other columns).
+    ## If the row does not exist yet (0 rows affected) or `rec.pk()` is `none`, validates with
+    ## `prepare_insert` and executes `INSERT` (using `INSERT INTO ... DEFAULT VALUES;` if no
+    ## columns need explicit values). When inserting with an omitted `INTEGER` primary key,
+    ## populates `self.data[pk_name]` from `last_rowid`.
+    ##
     ## @param db: Open `Database` instance exposing `.driver`.
-    ## @returns Async task resolving to this `Record` (with generated integer PK populated on insert).
+    ## @returns Async task resolving to this `Record` (`self`).
+    ## @raises str: On missing required fields, closed database handle, or SQLite constraint
+    ##   violations (`UNIQUE`, `NOT NULL`, `FOREIGN KEY`).
+    ## @see Record.set, Record.delete, kiranadb.queryset.QuerySet.create
+    ## @example Updating an existing fetched record
+    ## ```kirana
+    ## rec = await db.objects(Photo).by_pk("p1")
+    ## rec.set("status", 2)
+    ## await rec.save(db)
+    ## ```
+    ## @example Idempotently saving a PK-only tag record
+    ## ```kirana
+    ## from kiranadb.model import Record
+    ##
+    ## tag = Record(Tag, {"id": "featured"})
+    ## await tag.save(db) # INSERTs row
+    ## await tag.save(db) # Sees existing PK and returns cleanly
+    ## ```
     def save(db):
         return async _save_record_sync(db, self)
 
     ## Asynchronously deletes this record from `db` by its primary key.
+    ##
+    ## Returns `0` immediately without executing SQL if `self.pk()` is `none`.
+    ##
     ## @param db: Open `Database` instance exposing `.driver`.
-    ## @returns Async task resolving to the integer number of deleted rows (`0` if PK is `none`).
+    ## @returns Async task resolving to the integer number of deleted rows (`0` or `1`).
+    ## @raises str: On closed handle or `FOREIGN KEY` `RESTRICT` violation.
+    ## @see Record.save, kiranadb.queryset.QuerySet.delete
+    ## @example Deleting a fetched record and checking the deleted count
+    ## ```kirana
+    ## rec = await db.objects(Photo).by_pk("p4")
+    ## removed = await rec.delete(db)
+    ## print("Deleted rows:", removed) # 1
+    ## ```
+    ## @example Deleting an unsaved record with no primary key
+    ## ```kirana
+    ## from kiranadb.model import Record
+    ##
+    ## draft = Record(Job, {"title": "Unsaved"})
+    ## removed = await draft.delete(db) # 0
+    ## ```
     def delete(db):
         return async _delete_record_sync(db, self)
 
@@ -218,9 +464,37 @@ def _delete_record_sync(db, rec: Record) -> int:
     return res["changes"]
 
 ## Creates a `ModelSpec` schema definition for use with `Database.objects` and `auto_migrate`.
+##
 ## @param table: SQLite table name.
 ## @param fields: Dictionary mapping column names to `Field` descriptors.
-## @param composite_indexes: Optional list of multi-column index column-name lists.
+## @param composite_indexes: Optional list of column-name lists defining multi-column secondary
+##   indexes (default `none`).
 ## @returns Constructed `ModelSpec` instance.
+## @see ModelSpec, kiranadb.Database.objects, kiranadb.Database.auto_migrate
+## @example Defining a simple relational model
+## ```kirana
+## from kiranadb import define_model, TextField, IntField
+##
+## Album = define_model("albums", {
+##     "id": TextField(primary_key=true),
+##     "name": TextField(unique=true, index=true),
+##     "created_at": IntField(default=0)
+## })
+## ```
+## @example Defining a model with multi-column composite indexes
+## ```kirana
+## from kiranadb import define_model, TextField, IntField, FloatField, ForeignKey
+##
+## Photo = define_model(
+##     "photos",
+##     {
+##         "id": TextField(primary_key=true),
+##         "album_id": ForeignKey("albums", nullable=true, index=false),
+##         "status": IntField(default=0),
+##         "sharpness": FloatField(default=0.0)
+##     },
+##     composite_indexes=[["album_id", "status", "sharpness"]]
+## )
+## ```
 def define_model(table: str, fields: dict, composite_indexes: list = none) -> ModelSpec:
     return ModelSpec(table, fields, composite_indexes)
