@@ -25,9 +25,7 @@ from kiranadb.blob_cache import BlobCache, open_blob_cache as _open_blob_cache  
 ## @param index: Create a secondary B-tree index automatically.
 ## @param default: Optional default integer value.
 ## @returns Configured `Field` specification.
-def IntField(primary_key: bool = false, auto_increment: bool = false,  # kiranalint: ignore W005
-             nullable: bool = false, unique: bool = false, index: bool = false,
-             default = none):
+def IntField(primary_key: bool = false, auto_increment: bool = false, nullable: bool = false, unique: bool = false, index: bool = false, default = none):  # kiranalint: ignore W005
     return _IntField(primary_key, auto_increment, nullable, unique, index, default)
 
 ## Defines a 64-bit `REAL` floating-point column.
@@ -36,8 +34,7 @@ def IntField(primary_key: bool = false, auto_increment: bool = false,  # kiranal
 ## @param index: Create a secondary index for range/sort queries.
 ## @param default: Optional default float value.
 ## @returns Configured `Field` specification.
-def FloatField(nullable: bool = false, unique: bool = false, index: bool = false,  # kiranalint: ignore W005
-               default = none):
+def FloatField(nullable: bool = false, unique: bool = false, index: bool = false, default = none):  # kiranalint: ignore W005
     return _FloatField(nullable, unique, index, default)
 
 ## Defines a UTF-8 `TEXT` column.
@@ -47,8 +44,7 @@ def FloatField(nullable: bool = false, unique: bool = false, index: bool = false
 ## @param index: Create a secondary index.
 ## @param default: Optional default string value.
 ## @returns Configured `Field` specification.
-def TextField(primary_key: bool = false, nullable: bool = false, unique: bool = false,  # kiranalint: ignore W005
-              index: bool = false, default = none):
+def TextField(primary_key: bool = false, nullable: bool = false, unique: bool = false, index: bool = false, default = none):  # kiranalint: ignore W005
     return _TextField(primary_key, nullable, unique, index, default)
 
 ## Defines a boolean column stored compactly as SQLite `INTEGER` (`0`/`1`).
@@ -88,8 +84,7 @@ def DateTimeField(nullable: bool = false, index: bool = false, default = 0):  # 
 ## @param index: Automatically create an index on the foreign key column.
 ## @param on_delete: Referential action (`"NO ACTION"`, `"RESTRICT"`, `"SET NULL"`, `"SET DEFAULT"`, `"CASCADE"`).
 ## @returns Configured `Field` specification.
-def ForeignKey(ref_table: str, ref_col: str = "id", kind: str = "text",  # kiranalint: ignore W005
-               nullable: bool = true, index: bool = true, on_delete: str = "SET NULL"):
+def ForeignKey(ref_table: str, ref_col: str = "id", kind: str = "text", nullable: bool = true, index: bool = true, on_delete: str = "SET NULL"):  # kiranalint: ignore W005
     return _ForeignKey(ref_table, ref_col, kind, nullable, index, on_delete)
 
 ## Registers a typed ORM model specification used by `db.objects(Model)` and `db.auto_migrate()`.

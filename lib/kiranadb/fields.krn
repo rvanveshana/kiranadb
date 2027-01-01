@@ -141,9 +141,7 @@ class Field:
 ## @param index: Create a secondary B-tree index (default `false`).
 ## @param default: Optional default integer value (default `none`).
 ## @returns Configured `Field` instance of kind `"int"`.
-def IntField(primary_key: bool = false, auto_increment: bool = false,  # kiranalint: ignore W005
-             nullable: bool = false, unique: bool = false, index: bool = false,
-             default = none) -> Field:
+def IntField(primary_key: bool = false, auto_increment: bool = false, nullable: bool = false, unique: bool = false, index: bool = false, default = none) -> Field:  # kiranalint: ignore W005
     hd = default != none or nullable
     return Field("int", primary_key, auto_increment, nullable, unique, index, default, hd)
 
@@ -153,8 +151,7 @@ def IntField(primary_key: bool = false, auto_increment: bool = false,  # kiranal
 ## @param index: Create a secondary B-tree index (default `false`).
 ## @param default: Optional default float value (default `none`).
 ## @returns Configured `Field` instance of kind `"float"`.
-def FloatField(nullable: bool = false, unique: bool = false, index: bool = false,  # kiranalint: ignore W005
-               default = none) -> Field:
+def FloatField(nullable: bool = false, unique: bool = false, index: bool = false, default = none) -> Field:  # kiranalint: ignore W005
     hd = default != none or nullable
     return Field("float", false, false, nullable, unique, index, default, hd)
 
@@ -165,8 +162,7 @@ def FloatField(nullable: bool = false, unique: bool = false, index: bool = false
 ## @param index: Create a secondary B-tree index (default `false`).
 ## @param default: Optional default string value (default `none`).
 ## @returns Configured `Field` instance of kind `"text"`.
-def TextField(primary_key: bool = false, nullable: bool = false, unique: bool = false,  # kiranalint: ignore W005
-              index: bool = false, default = none) -> Field:
+def TextField(primary_key: bool = false, nullable: bool = false, unique: bool = false, index: bool = false, default = none) -> Field:  # kiranalint: ignore W005
     hd = default != none or nullable
     return Field("text", primary_key, false, nullable, unique, index, default, hd)
 
@@ -210,7 +206,5 @@ def DateTimeField(nullable: bool = false, index: bool = false, default = 0) -> F
 ## @param index: Automatically create a secondary index on the foreign key column (default `true`).
 ## @param on_delete: SQLite `ON DELETE` referential action (`"NO ACTION"`, `"RESTRICT"`, `"SET NULL"`, `"SET DEFAULT"`, `"CASCADE"`).
 ## @returns Configured `Field` instance with foreign key metadata.
-def ForeignKey(ref_table: str, ref_col: str = "id", kind: str = "text",  # kiranalint: ignore W005
-               nullable: bool = true, index: bool = true,
-               on_delete: str = "SET NULL") -> Field:
+def ForeignKey(ref_table: str, ref_col: str = "id", kind: str = "text", nullable: bool = true, index: bool = true, on_delete: str = "SET NULL") -> Field:  # kiranalint: ignore W005
     return Field(kind, false, false, nullable, false, index, none, nullable, ref_table, ref_col, on_delete)
