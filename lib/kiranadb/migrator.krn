@@ -1,10 +1,12 @@
 # kirana: language=en
-## kiranadb.migrator — Django-style Pure-Async Auto-Migration Engine.
+## kiranadb.migrator — Pure-async declarative SQLite auto-migration engine.
 ##
-## Introspects live SQLite schema (`sqlite_master`, `PRAGMA table_info`, `PRAGMA index_list`),
-## computes diffs including nullability and default changes, safely applies DDL or shadow-table
-## rebuilds in a transaction, preserves safe additive ops when destructive drops are skipped,
-## and records monotonic collision-free history entries in `_kiranadb_migrations`.
+## Introspects the live SQLite catalog (`sqlite_master`, `PRAGMA table_info`,
+## `PRAGMA index_list`), diffs each `ModelSpec` across table existence, column types, primary
+## keys, nullability, defaults, and secondary indexes, runs additive DDL or atomic
+## `__kdb_tmp_<table>` shadow-table rebuilds inside a transaction, guards destructive column
+## drops by default (while preserving safe additive operations via `fallback_ops`), and logs
+## monotonic collision-free history records into `_kiranadb_migrations`.
 
 from kirana.time import now_ms
 from kiranadb.fields import quote_ident
@@ -209,24 +211,107 @@ def _apply_migrations_sync(drv, models: list, allow_destructive: bool, dry_run: 
     return {"applied": applied_sql, "skipped": skipped, "warnings": plan["warnings"], "plan": ops}
 
 ## Asynchronously computes the migration plan needed to sync the live SQLite schema with `models`.
+##
+## Ensures `_kiranadb_migrations` exists, then inspects `sqlite_master`, `PRAGMA table_info`,
+## and `PRAGMA index_list` for every `ModelSpec` without mutating user tables. Each operation
+## dictionary includes `"kind"` (`"create_table"`, `"create_index"`, `"add_column"`,
+## `"rebuild_table"`, `"rebuild_copy"`, `"rebuild_swap"`, or `"drop_columns"`), `"table"`,
+## `"destructive"`, and `"sql"`. Destructive `"drop_columns"` entries also include `"columns"`,
+## `"rebuild_ops"`, and safe `"fallback_ops"`.
+##
 ## @param db: Open `Database` instance exposing `.driver`.
-## @param models: List of `ModelSpec` definitions to diff against the live database schema.
-## @returns Async task resolving to a dictionary with `"operations"` (planned operation dicts) and `"warnings"` (warning strings).
+## @param models: List of `ModelSpec` definitions to diff against the live database schema
+##   (place parent tables before child tables referencing them).
+## @returns Async task resolving to `{"operations": list[dict], "warnings": list[str]}`.
+## @raises str: When the database handle is closed or SQLite introspection fails.
+## @note Tables not listed in `models` (such as FTS5 virtual tables or custom tables) are
+##   left untouched.
+## @see auto_migrate, migration_history
+## @example Previewing pending DDL statements before migrating in CI
+## ```kirana
+## from kiranadb.migrator import plan_migrations
+##
+## plan = await plan_migrations(db, [Album, Photo])
+## for op in plan["operations"]:
+##     print(op["kind"], "->", op["sql"])
+## ```
+## @example Failing a CI check when a schema change would drop columns
+## ```kirana
+## plan = await db.plan_migrations([PhotoV2])
+## if plan["warnings"].length() > 0:
+##     raise "Blocked destructive migration: " + plan["warnings"][0]
+## ```
 def plan_migrations(db, models: list):
     return async _compute_plan_sync(db.driver, models)
 
 ## Asynchronously computes and applies schema migrations for `models` inside a transaction.
+##
+## Runs `PRAGMA foreign_keys=OFF;` outside the transaction, executes all planned DDL inside a
+## writer-exclusive `TxHandle` transaction (`BEGIN IMMEDIATE` / `COMMIT`), logs a monotonic
+## collision-free entry in `_kiranadb_migrations` when at least one statement runs, and always
+## restores `PRAGMA foreign_keys=ON;` on both commit and rollback.
+##
+## When `allow_destructive` is `false` (default), any `"drop_columns"` rebuild is skipped and
+## recorded in `"skipped"` and `"warnings"`, while safe additive columns and indexes in its
+## `"fallback_ops"` still execute so releases are not blocked.
+##
 ## @param db: Open `Database` instance exposing `.driver`.
-## @param models: List of `ModelSpec` definitions to migrate.
-## @param allow_destructive: Permit table rebuilds that drop columns removed from a model (default `false`).
-## @param dry_run: Compute and return the migration plan without executing DDL statements (default `false`).
-## @returns Async task resolving to a summary dict with `"applied"`, `"skipped"`, `"warnings"`, and `"plan"` keys.
+## @param models: List of `ModelSpec` definitions to migrate (parent models first).
+## @param allow_destructive: Permit shadow-table rebuilds that drop columns removed from a
+##   model (default `false`).
+## @param dry_run: Compute and return the migration plan without executing DDL statements or
+##   recording history (default `false`).
+## @returns Async task resolving to `{"applied": list[str], "skipped": list[str],
+##   "warnings": list[str], "plan": list[dict]}`.
+## @raises str: On closed handle, DDL failure, or constraint violation during shadow-table copy
+##   (rolls back the entire migration transaction automatically).
+## @warning Take a backup (after `await db.checkpoint()`) before running with
+##   `allow_destructive=true` on production user databases.
+## @see plan_migrations, migration_history
+## @example Standard safe startup migration (idempotent on repeated runs)
+## ```kirana
+## report = await db.auto_migrate([Album, Photo])
+## print("Applied statements:", report["applied"].length())
+## ```
+## @example Dry-run preview without modifying the database
+## ```kirana
+## preview = await db.auto_migrate([PhotoV2], allow_destructive=false, dry_run=true)
+## print("Planned operations:", preview["plan"].length(), "| Warnings:", preview["warnings"])
+## ```
+## @example Opting into a destructive column drop after reviewing warnings
+## ```kirana
+## safe = await db.auto_migrate([PhotoV4], allow_destructive=false)
+## if safe["skipped"].length() > 0:
+##     await db.checkpoint()
+##     applied = await db.auto_migrate([PhotoV4], allow_destructive=true)
+##     print("Rebuilt with statements:", applied["applied"].length())
+## ```
 def auto_migrate(db, models: list, allow_destructive: bool = false, dry_run: bool = false):
     return async _apply_migrations_sync(db.driver, models, allow_destructive, dry_run)
 
 ## Asynchronously retrieves all applied migration records from `_kiranadb_migrations`.
+##
+## Creates `_kiranadb_migrations` if it does not yet exist, then returns every recorded audit
+## entry ordered by `id ASC`. Each entry contains `"id"` (`int`), `"name"` (`str` in the form
+## `auto_<ts>_<seq>_<count>`), `"sql"` (newline-joined DDL statements), and `"applied_at"`
+## (Unix milliseconds).
+##
 ## @param db: Open `Database` instance exposing `.driver`.
-## @returns Async task resolving to a `list` of row dicts (`"id"`, `"name"`, `"sql"`, `"applied_at"`) ordered by `id` ascending.
+## @returns Async task resolving to a `list[dict]` of migration history records.
+## @raises str: When the database handle is closed or the query fails.
+## @see auto_migrate, plan_migrations
+## @example Printing the full migration audit log
+## ```kirana
+## history = await db.migration_history()
+## for entry in history:
+##     print(entry["id"], entry["name"], "at", entry["applied_at"])
+## ```
+## @example Verifying whether any migrations have been applied yet
+## ```kirana
+## history = await db.migration_history()
+## if history.length() == 0:
+##     print("Fresh database — no migrations applied yet.")
+## ```
 def migration_history(db):
     return async _history_sync(db.driver)
 

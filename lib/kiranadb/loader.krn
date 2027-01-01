@@ -1,16 +1,56 @@
 # kirana: language=en
-## kiranadb.loader — Cross-OS native kiranadb library discovery (runtime-cached by kirana.ffi).
+## kiranadb.loader — Cross-OS native KiranaDB shared-library discovery.
 ##
-## Resolves and loads the native KiranaDB shared library (`.dll`, `.so`, or `.dylib`)
-## via an explicit path, the `KIRANADB_LIB` environment override, or built-in
-## `kirana.ffi.open("kiranadb")` auto-discovery across Windows, Linux, and macOS.
+## Resolves and loads the native KiranaDB binary (`kiranadb.dll` on Windows, `libkiranadb.so`
+## on Linux, or `libkiranadb.dylib` on macOS) via an explicit path, the `KIRANADB_LIB`
+## environment variable, or `kirana.ffi.open("kiranadb")` auto-discovery. Handle caching across
+## repeated opens is managed by the KiranaLang FFI runtime.
 
 from kirana.ffi import open as ffi_open
 from kirana.path import env_get
 
 ## Locates and opens the native KiranaDB shared library via `kirana.ffi.open`.
-## @param explicit_path: Optional explicit library path checked before `KIRANADB_LIB` and `kirana.ffi.open("kiranadb")`.
-## @returns Non-negative integer FFI library handle (raises if the native library cannot be loaded).
+##
+## Resolution follows a strict three-tier priority order:
+## 1. If `explicit_path` is non-empty, passes it directly to `kirana.ffi.open`.
+## 2. Otherwise, checks the `KIRANADB_LIB` environment variable; if set and non-empty, opens
+##    that path.
+## 3. Otherwise, delegates to `kirana.ffi.open("kiranadb")`, which searches the executable
+##    directory, `KIRANA_LIB_DIRS`, `./dist/lib`, `./zig-out/bin`, `./zig-out/lib`, and
+##    installed package directories for the platform-native shared library.
+##
+## @param explicit_path: Optional path to the native shared library checked before
+##   `KIRANADB_LIB` and built-in `kirana.ffi.open("kiranadb")` discovery. Pass `""` to use
+##   auto-discovery.
+## @returns Non-negative integer FFI library handle usable with `kirana.ffi.call_*` functions.
+## @raises str: When the native library cannot be found or fails to load from any tier.
+## @note The caller owns the returned FFI handle and must release it via `kirana.ffi.close`
+##   once native resources using it have been closed.
+## @see kiranadb.driver.open_driver_sync, kiranadb.blob_cache.open_blob_cache
+## @example Zero-config auto-discovery across Windows, Linux, and macOS
+## ```kirana
+## from kiranadb.loader import load_native
+## from kirana.ffi import close as ffi_close, call_cstr_0
+##
+## lib = load_native()
+## print("Loaded KiranaDB:", call_cstr_0(lib, "kdb_version"))
+## ffi_close(lib)
+## ```
+## @example Pinning an explicit library path in a packaged installer
+## ```kirana
+## from kiranadb.loader import load_native
+##
+## lib = load_native("/opt/studio/lib/libkiranadb.so")
+## ```
+## @example Handling a missing native library gracefully at startup
+## ```kirana
+## from kiranadb.loader import load_native
+##
+## try:
+##     lib = load_native("nonexistent/kiranadb.dll")
+## except err:
+##     print("Native core unavailable:", err)
+## ```
 def load_native(explicit_path: str = "") -> int:
     if explicit_path != "":
         return ffi_open(explicit_path)
