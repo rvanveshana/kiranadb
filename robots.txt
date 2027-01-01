@@ -1,4 +1,4 @@
 User-agent: *
-Allow: /latest/
-Disallow: /v*/
+Allow: /kiranadb/latest/
+Disallow: /kiranadb/v*/
 Sitemap: https://rvanveshana.github.io/kiranadb/sitemap.xml
