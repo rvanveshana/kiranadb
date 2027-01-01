@@ -30,7 +30,7 @@ pub const BlobCache = struct {
 
     pub fn open(allocator: std.mem.Allocator, path: [*:0]const u8, max_mb: i64) !*BlobCache {
         const path_slice = std.mem.span(path);
-        const is_mem = std.mem.eql(u8, path_slice, ":memory:");
+        const is_mem = engine.isMemoryPath(path_slice);
         var db: ?*c.sqlite3 = null;
         const flags = c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE | c.SQLITE_OPEN_FULLMUTEX | c.SQLITE_OPEN_URI;
         if (c.sqlite3_open_v2(path, &db, flags, null) != c.SQLITE_OK or db == null) {
@@ -40,14 +40,28 @@ pub const BlobCache = struct {
         errdefer _ = c.sqlite3_close_v2(db.?);
 
         _ = c.sqlite3_busy_timeout(db.?, 10000);
+        // Set page_size BEFORE journal_mode=WAL so new databases adopt 8 KB pages.
+        _ = c.sqlite3_exec(db.?, "PRAGMA page_size=8192;", null, null, null);
         if (!is_mem) {
             _ = c.sqlite3_exec(db.?, "PRAGMA journal_mode=WAL;", null, null, null);
             _ = c.sqlite3_exec(db.?, "PRAGMA synchronous=NORMAL;", null, null, null);
             _ = c.sqlite3_exec(db.?, "PRAGMA mmap_size=268435456;", null, null, null);
         }
-        _ = c.sqlite3_exec(db.?, "PRAGMA page_size=8192;", null, null, null);
         _ = c.sqlite3_exec(db.?, "PRAGMA temp_store=MEMORY;", null, null, null);
         if (c.sqlite3_exec(db.?, schema_sql, null, null, null) != c.SQLITE_OK) return error.SchemaFailed;
+
+        // Seed monotonic LRU tick above existing persisted entries so restarts never invert LRU order.
+        var initial_tick: i64 = 1;
+        {
+            var st_max: ?*c.sqlite3_stmt = null;
+            if (c.sqlite3_prepare_v2(db.?, "SELECT COALESCE(MAX(last_accessed), 0) + 1 FROM blobs;", -1, &st_max, null) == c.SQLITE_OK and st_max != null) {
+                defer _ = c.sqlite3_finalize(st_max.?);
+                if (c.sqlite3_step(st_max.?) == c.SQLITE_ROW) {
+                    const next_t = c.sqlite3_column_int64(st_max.?, 0);
+                    initial_tick = if (next_t > 1) next_t else 1;
+                }
+            }
+        }
 
         const cache = try allocator.create(BlobCache);
         errdefer allocator.destroy(cache);
@@ -63,12 +77,14 @@ pub const BlobCache = struct {
         const st_del = try prep(db.?, "DELETE FROM blobs WHERE k = ?1;");
         errdefer _ = c.sqlite3_finalize(st_del);
 
-        const cap_mb = if (max_mb <= 0) 512 else max_mb;
+        const cap_mb: i64 = if (max_mb <= 0) 512 else max_mb;
+        const max_bytes: i64 = cap_mb *| @as(i64, 1024 * 1024);
         cache.* = .{
             .allocator = allocator,
             .db = db.?,
             .is_memory = is_mem,
-            .max_bytes = cap_mb * 1024 * 1024,
+            .max_bytes = max_bytes,
+            .tick = .init(initial_tick),
             .st_put = st_put,
             .st_get = st_get,
             .st_size = st_size,
@@ -105,7 +121,12 @@ pub const BlobCache = struct {
         _ = c.sqlite3_bind_int64(self.st_put, 4, self.tick.fetchAdd(1, .monotonic));
         const rc = c.sqlite3_step(self.st_put);
         _ = c.sqlite3_reset(self.st_put);
-        return if (rc == c.SQLITE_DONE) @intCast(len) else -@as(i64, @intCast(rc));
+        if (rc != c.SQLITE_DONE) return -@as(i64, @intCast(rc));
+
+        if (self.max_bytes > 0 and self.statsLocked(1) > self.max_bytes) {
+            _ = self.evictLruLocked(self.max_bytes);
+        }
+        return @intCast(len);
     }
 
     pub fn sizeOf(self: *BlobCache, key: [*:0]const u8) i64 {
@@ -120,6 +141,10 @@ pub const BlobCache = struct {
         return out;
     }
 
+    /// Reads cached payload for `key` into `out[0..cap]`.
+    /// Returns `-1` on miss, or the true blob byte size `n` on hit.
+    /// If `out != null` and `n > cap`, no bytes are copied so the caller can
+    /// reallocate a buffer of size `n` and retry cleanly without truncation.
     pub fn get(self: *BlobCache, key: [*:0]const u8, out: ?[*]u8, cap: usize) i64 {
         self.lock.acquire();
         defer self.lock.release();
@@ -132,24 +157,30 @@ pub const BlobCache = struct {
             return -1;
         }
         const n: usize = @intCast(@max(0, c.sqlite3_column_bytes(self.st_get, 0)));
-        if (n > 0) {
-            if (out) |dst| {
+        if (out) |dst| {
+            if (n > cap) {
+                _ = c.sqlite3_reset(self.st_get);
+                return @intCast(n);
+            }
+            if (n > 0) {
                 if (c.sqlite3_column_blob(self.st_get, 0)) |src_raw| {
                     const src: [*]const u8 = @ptrCast(src_raw);
-                    const take = @min(n, cap);
-                    @memcpy(dst[0..take], src[0..take]);
+                    @memcpy(dst[0..n], src[0..n]);
                 }
             }
+        } else {
+            _ = c.sqlite3_reset(self.st_get);
+            return @intCast(n);
         }
         _ = c.sqlite3_reset(self.st_get);
 
-        // Update LRU access counter
+        // Update LRU access counter on completed read
         _ = c.sqlite3_reset(self.st_touch);
         _ = c.sqlite3_bind_int64(self.st_touch, 1, self.tick.fetchAdd(1, .monotonic));
         _ = c.sqlite3_bind_text(self.st_touch, 2, key, -1, transient);
         _ = c.sqlite3_step(self.st_touch);
         _ = c.sqlite3_reset(self.st_touch);
-        return @intCast(if (out != null) @min(n, cap) else n);
+        return @intCast(n);
     }
 
     pub fn remove(self: *BlobCache, key: [*:0]const u8) i64 {
@@ -163,9 +194,7 @@ pub const BlobCache = struct {
         return @intCast(c.sqlite3_changes64(self.db));
     }
 
-    pub fn stats(self: *BlobCache, kind: i64) i64 {
-        self.lock.acquire();
-        defer self.lock.release();
+    fn statsLocked(self: *BlobCache, kind: i64) i64 {
         const sql: [*:0]const u8 = if (kind == 0)
             "SELECT COUNT(*) FROM blobs;"
         else
@@ -176,12 +205,17 @@ pub const BlobCache = struct {
         return if (c.sqlite3_step(st.?) == c.SQLITE_ROW) @intCast(c.sqlite3_column_int64(st.?, 0)) else 0;
     }
 
-    pub fn evictLru(self: *BlobCache, target_bytes_in: i64) i64 {
-        const limit = if (target_bytes_in >= 0) target_bytes_in else self.max_bytes;
-        var total = self.stats(1);
-        if (total <= limit) return 0;
+    pub fn stats(self: *BlobCache, kind: i64) i64 {
         self.lock.acquire();
         defer self.lock.release();
+        return self.statsLocked(kind);
+    }
+
+    fn evictLruLocked(self: *BlobCache, target_bytes_in: i64) i64 {
+        const limit = if (target_bytes_in >= 0) target_bytes_in else self.max_bytes;
+        var total = self.statsLocked(1);
+        if (total <= limit) return 0;
+
         var evicted: i64 = 0;
         var st_old: ?*c.sqlite3_stmt = null;
         if (c.sqlite3_prepare_v2(self.db, "SELECT k, byte_size FROM blobs ORDER BY last_accessed ASC LIMIT 64;", -1, &st_old, null) != c.SQLITE_OK or st_old == null) return 0;
@@ -192,6 +226,10 @@ pub const BlobCache = struct {
             for (keys.items) |k| self.allocator.free(k);
             keys.deinit(self.allocator);
         }
+
+        const in_tx = c.sqlite3_exec(self.db, "BEGIN IMMEDIATE;", null, null, null) == c.SQLITE_OK;
+        var tx_ok = true;
+
         while (total > limit) {
             keys.clearRetainingCapacity();
             _ = c.sqlite3_reset(st_old.?);
@@ -214,13 +252,31 @@ pub const BlobCache = struct {
                 _ = c.sqlite3_reset(self.st_del);
                 const transient: c.sqlite3_destructor_type = @ptrFromInt(@as(usize, @bitCast(@as(isize, -1))));
                 _ = c.sqlite3_bind_text(self.st_del, 1, k.ptr, -1, transient);
-                _ = c.sqlite3_step(self.st_del);
+                const drc = c.sqlite3_step(self.st_del);
+                _ = c.sqlite3_reset(self.st_del);
+                if (drc != c.SQLITE_DONE) tx_ok = false;
                 evicted += 1;
                 self.allocator.free(k);
             }
             keys.items.len = 0;
+            if (!tx_ok) break;
+        }
+
+        if (in_tx) {
+            if (tx_ok) {
+                _ = c.sqlite3_exec(self.db, "COMMIT;", null, null, null);
+            } else {
+                _ = c.sqlite3_exec(self.db, "ROLLBACK;", null, null, null);
+                return 0;
+            }
         }
         return evicted;
+    }
+
+    pub fn evictLru(self: *BlobCache, target_bytes_in: i64) i64 {
+        self.lock.acquire();
+        defer self.lock.release();
+        return self.evictLruLocked(target_bytes_in);
     }
 };
 

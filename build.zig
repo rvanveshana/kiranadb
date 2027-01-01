@@ -7,6 +7,7 @@ pub fn build(b: *std.Build) void {
     const sqlite_flags: []const []const u8 = &.{
         "-O2",
         "-DSQLITE_THREADSAFE=1",
+        "-DSQLITE_DQS=0",
         "-DSQLITE_ENABLE_FTS5",
         "-DSQLITE_ENABLE_JSON1",
         "-DSQLITE_ENABLE_RTREE",

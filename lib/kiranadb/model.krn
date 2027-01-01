@@ -4,7 +4,7 @@
 ## Defines `ModelSpec` for table DDL, index specs, row hydration, and insert validation,
 ## along with `Record` instances supporting active-record `save` and `delete`.
 
-from kiranadb.fields import Field
+from kiranadb.fields import Field, quote_ident
 
 ## Schema descriptor for a KiranaDB ORM table, its fields, primary key, and indexes.
 class ModelSpec:
@@ -45,7 +45,7 @@ class ModelSpec:
         for name in self.field_names:
             f = self.fields[name]
             defs.append(f.column_ddl(name))
-        return 'CREATE TABLE IF NOT EXISTS "' + tbl + '" (' + ", ".join(defs) + ");"
+        return "CREATE TABLE IF NOT EXISTS " + quote_ident(tbl) + " (" + ", ".join(defs) + ");"
 
     ## Builds secondary single-column and composite index specifications for this model.
     ## @returns List of index spec dictionaries containing `"name"`, `"columns"`, and `"unique"` keys.
@@ -61,17 +61,31 @@ class ModelSpec:
             out.append({"name": idx_name, "columns": cols, "unique": false})
         return out
 
-    ## Hydrates a raw SQLite row dictionary into a typed `Record` using field `from_db` converters.
+    ## Decodes a raw SQLite row dictionary via field `from_db` converters.
     ## @param row: Dictionary mapping column names to raw values returned by the driver.
-    ## @returns Hydrated `Record` bound to this `ModelSpec`.
-    def hydrate(row: dict) -> Record:
+    ## @param only_present: When `true`, decode only columns present in `row` without filling defaults.
+    ## @returns Decoded dictionary of field values.
+    def decode_row(row: dict, only_present: bool = false) -> dict:
         data = {}
+        if only_present:
+            for name in row.keys():
+                if self.has_field(name):
+                    data[name] = self.fields[name].from_db(row[name])
+                else:
+                    data[name] = row[name]
+            return data
         for name in self.field_names:
             if row.contains(name):
                 data[name] = self.fields[name].from_db(row[name])
             else:
                 data[name] = self.fields[name].default
-        return Record(self, data)
+        return data
+
+    ## Hydrates a raw SQLite row dictionary into a typed `Record` using field `from_db` converters.
+    ## @param row: Dictionary mapping column names to raw values returned by the driver.
+    ## @returns Hydrated `Record` bound to this `ModelSpec`.
+    def hydrate(row: dict) -> Record:
+        return Record(self, self.decode_row(row, false))
 
     ## Validates and encodes field values from `data` for an `INSERT` statement.
     ## @param data: Dictionary of column names to Kirana values to insert.
@@ -84,7 +98,7 @@ class ModelSpec:
             if data.contains(name):
                 cols.append(name)
                 vals.append(f.to_db(data[name]))
-            elif f.primary_key and f.auto_increment:
+            elif f.primary_key and f.sql_type() == "INTEGER":
                 continue
             elif f.has_default:
                 cols.append(name)
@@ -139,7 +153,7 @@ class Record:
 
     ## Asynchronously persists this record to `db` via `UPDATE` (if existing PK) or `INSERT`.
     ## @param db: Open `Database` instance exposing `.driver`.
-    ## @returns Async task resolving to this `Record` (with auto-increment PK populated on insert).
+    ## @returns Async task resolving to this `Record` (with generated integer PK populated on insert).
     def save(db):
         return async _save_record_sync(db, self)
 
@@ -153,6 +167,8 @@ def _save_record_sync(db, rec: Record) -> Record:
     spec = rec.spec
     pk_name = spec.pk_name
     pk_val = rec.pk()
+    qtbl = quote_ident(spec.table)
+    qpk = quote_ident(pk_name)
     if pk_val != none:
         sets = []
         params = []
@@ -160,22 +176,34 @@ def _save_record_sync(db, rec: Record) -> Record:
             if name == pk_name:
                 continue
             if rec.data.contains(name):
-                sets.append('"' + name + '" = ?')
+                sets.append(quote_ident(name) + " = ?")
                 params.append(spec.fields[name].to_db(rec.data[name]))
-        params.append(spec.fields[pk_name].to_db(pk_val))
-        sql = 'UPDATE "' + spec.table + '" SET ' + ", ".join(sets) + ' WHERE "' + pk_name + '" = ?;'
-        res = db.driver.execute_sync(sql, params)
-        if res["changes"] > 0:
-            return rec
+        if sets.length() > 0:
+            params.append(spec.fields[pk_name].to_db(pk_val))
+            sql = "UPDATE " + qtbl + " SET " + ", ".join(sets) + " WHERE " + qpk + " = ?;"
+            res = db.driver.execute_sync(sql, params)
+            if res["changes"] > 0:
+                return rec
+        else:
+            existing = db.driver.query_sync(
+                "SELECT 1 AS ok FROM " + qtbl + " WHERE " + qpk + " = ? LIMIT 1;",
+                [spec.fields[pk_name].to_db(pk_val)]
+            )
+            if existing.length() > 0:
+                return rec
     prep = spec.prepare_insert(rec.data)
-    qcols = []
-    phs = []
-    for c in prep["cols"]:
-        qcols.append('"' + c + '"')
-        phs.append("?")
-    sql = 'INSERT INTO "' + spec.table + '" (' + ", ".join(qcols) + ") VALUES (" + ", ".join(phs) + ");"
-    res = db.driver.execute_sync(sql, prep["vals"])
-    if pk_val is none and spec.fields[pk_name].auto_increment:
+    if prep["cols"].length() == 0:
+        sql = "INSERT INTO " + qtbl + " DEFAULT VALUES;"
+        res = db.driver.execute_sync(sql, none)
+    else:
+        qcols = []
+        phs = []
+        for c in prep["cols"]:
+            qcols.append(quote_ident(c))
+            phs.append("?")
+        sql = "INSERT INTO " + qtbl + " (" + ", ".join(qcols) + ") VALUES (" + ", ".join(phs) + ");"
+        res = db.driver.execute_sync(sql, prep["vals"])
+    if pk_val is none and spec.fields[pk_name].sql_type() == "INTEGER":
         rec.data[pk_name] = res["last_rowid"]
     return rec
 
@@ -185,7 +213,7 @@ def _delete_record_sync(db, rec: Record) -> int:
     pk_val = rec.pk()
     if pk_val is none:
         return 0
-    sql = 'DELETE FROM "' + spec.table + '" WHERE "' + pk_name + '" = ?;'
+    sql = "DELETE FROM " + quote_ident(spec.table) + " WHERE " + quote_ident(pk_name) + " = ?;"
     res = db.driver.execute_sync(sql, [spec.fields[pk_name].to_db(pk_val)])
     return res["changes"]
 

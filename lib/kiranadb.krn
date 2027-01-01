@@ -1,20 +1,21 @@
 # kirana: language=en
 ## kiranadb — Pure-Async Django-Style SQLite ORM, Auto-Migration Engine & Zero-Copy BlobCache.
 ##
-## Provides typed model fields (`IntField`, `TextField`, `FloatField`, `BoolField`, `JsonField`,
-## `ForeignKey`), WAL-mode concurrent reader pools, automatic schema migrations (`auto_migrate`),
-## atomic transactions, and high-speed binary thumbnail caching (`BlobCache`).
+## Provides typed model fields (`IntField`, `FloatField`, `TextField`, `BoolField`, `BlobField`,
+## `JsonField`, `DateTimeField`, `ForeignKey`), WAL-mode concurrent reader pools, automatic
+## schema migrations (`auto_migrate`), thread-isolated atomic transactions, and high-speed
+## binary thumbnail caching (`BlobCache`).
 
-from kiranadb.driver import SqliteDriver, open_driver, open_driver_sync
+from kiranadb.driver import SqliteDriver, open_driver_sync
 from kiranadb.fields import (
     Field as _Field, IntField as _IntField, FloatField as _FloatField,
     TextField as _TextField, BoolField as _BoolField, BlobField as _BlobField,
     JsonField as _JsonField, DateTimeField as _DateTimeField, ForeignKey as _ForeignKey
 )
-from kiranadb.model import ModelSpec, Record, define_model as _define_model
+from kiranadb.model import ModelSpec, define_model as _define_model
 from kiranadb.queryset import QuerySet
 from kiranadb.migrator import plan_migrations as _plan_migrations, auto_migrate as _auto_migrate, migration_history as _migration_history
-from kiranadb.blob_cache import BlobCache, open_blob_cache as _open_blob_cache
+from kiranadb.blob_cache import BlobCache, open_blob_cache as _open_blob_cache  # kiranalint: ignore E005
 
 ## Defines an `INTEGER` column on a KiranaDB model schema.
 ## @param primary_key: Mark column as the table primary key.
@@ -24,7 +25,7 @@ from kiranadb.blob_cache import BlobCache, open_blob_cache as _open_blob_cache
 ## @param index: Create a secondary B-tree index automatically.
 ## @param default: Optional default integer value.
 ## @returns Configured `Field` specification.
-def IntField(primary_key: bool = false, auto_increment: bool = false,
+def IntField(primary_key: bool = false, auto_increment: bool = false,  # kiranalint: ignore W005
              nullable: bool = false, unique: bool = false, index: bool = false,
              default = none):
     return _IntField(primary_key, auto_increment, nullable, unique, index, default)
@@ -35,7 +36,7 @@ def IntField(primary_key: bool = false, auto_increment: bool = false,
 ## @param index: Create a secondary index for range/sort queries.
 ## @param default: Optional default float value.
 ## @returns Configured `Field` specification.
-def FloatField(nullable: bool = false, unique: bool = false, index: bool = false,
+def FloatField(nullable: bool = false, unique: bool = false, index: bool = false,  # kiranalint: ignore W005
                default = none):
     return _FloatField(nullable, unique, index, default)
 
@@ -46,7 +47,7 @@ def FloatField(nullable: bool = false, unique: bool = false, index: bool = false
 ## @param index: Create a secondary index.
 ## @param default: Optional default string value.
 ## @returns Configured `Field` specification.
-def TextField(primary_key: bool = false, nullable: bool = false, unique: bool = false,
+def TextField(primary_key: bool = false, nullable: bool = false, unique: bool = false,  # kiranalint: ignore W005
               index: bool = false, default = none):
     return _TextField(primary_key, nullable, unique, index, default)
 
@@ -55,20 +56,20 @@ def TextField(primary_key: bool = false, nullable: bool = false, unique: bool = 
 ## @param index: Create a secondary index for fast boolean filters.
 ## @param default: Default boolean value (`false`).
 ## @returns Configured `Field` specification.
-def BoolField(nullable: bool = false, index: bool = false, default = false):
+def BoolField(nullable: bool = false, index: bool = false, default = false):  # kiranalint: ignore W005
     return _BoolField(nullable, index, default)
 
 ## Defines a binary `BLOB` column for raw bytes, thumbnails, or packed `f32` tensors.
 ## @param nullable: Allow `NULL` values (default `true`).
 ## @returns Configured `Field` specification.
-def BlobField(nullable: bool = true):
+def BlobField(nullable: bool = true):  # kiranalint: ignore W005
     return _BlobField(nullable)
 
 ## Defines a structured JSON column automatically serialized/deserialized as Kirana dicts/lists.
 ## @param nullable: Allow `NULL` values.
 ## @param default: Optional default JSON value.
 ## @returns Configured `Field` specification.
-def JsonField(nullable: bool = false, default = none):
+def JsonField(nullable: bool = false, default = none):  # kiranalint: ignore W005
     return _JsonField(nullable, default)
 
 ## Defines a Unix-millisecond timestamp column stored as `INTEGER`.
@@ -76,7 +77,7 @@ def JsonField(nullable: bool = false, default = none):
 ## @param index: Create a secondary index for chronological sorting.
 ## @param default: Default timestamp (`0`).
 ## @returns Configured `Field` specification.
-def DateTimeField(nullable: bool = false, index: bool = false, default = 0):
+def DateTimeField(nullable: bool = false, index: bool = false, default = 0):  # kiranalint: ignore W005
     return _DateTimeField(nullable, index, default)
 
 ## Defines a relational foreign key referencing another table's column.
@@ -85,25 +86,25 @@ def DateTimeField(nullable: bool = false, index: bool = false, default = 0):
 ## @param kind: Column type (`"text"` or `"int"`).
 ## @param nullable: Allow `NULL` values.
 ## @param index: Automatically create an index on the foreign key column.
-## @param on_delete: Referential action (`"SET NULL"`, `"CASCADE"`, `"RESTRICT"`).
+## @param on_delete: Referential action (`"NO ACTION"`, `"RESTRICT"`, `"SET NULL"`, `"SET DEFAULT"`, `"CASCADE"`).
 ## @returns Configured `Field` specification.
-def ForeignKey(ref_table: str, ref_col: str = "id", kind: str = "text",
+def ForeignKey(ref_table: str, ref_col: str = "id", kind: str = "text",  # kiranalint: ignore W005
                nullable: bool = true, index: bool = true, on_delete: str = "SET NULL"):
     return _ForeignKey(ref_table, ref_col, kind, nullable, index, on_delete)
 
 ## Registers a typed ORM model specification used by `db.objects(Model)` and `db.auto_migrate()`.
 ## @param table: SQLite table name.
-## @param fields: Dictionary mapping column names to Field instances.
+## @param fields: Dictionary mapping column names to `Field` instances.
 ## @param composite_indexes: Optional list of multi-column index definitions.
 ## @returns `ModelSpec` descriptor.
 def define_model(table: str, fields: dict, composite_indexes: list = none):
     return _define_model(table, fields, composite_indexes)
 
-## Opens a persistent SQLite WAL LRU `BlobCache` for thumbnails, decoded previews, and embeddings.
-## @param path: Path to the cache `.db` file.
+## Asynchronously opens a persistent SQLite WAL LRU `BlobCache` for thumbnails, decoded previews, and embeddings.
+## @param path: Path to the cache `.db` file (or `":memory:"`).
 ## @param max_mb: Maximum on-disk LRU budget in megabytes (default `512`).
 ## @param lib_path: Optional explicit native library path.
-## @returns Ready-to-use `BlobCache` instance.
+## @returns Async task resolving to an open `BlobCache` instance.
 def open_blob_cache(path: str, max_mb: int = 512, lib_path: str = ""):
     return _open_blob_cache(path, max_mb, lib_path)
 
@@ -127,82 +128,85 @@ class Database:
 
     ## Executes one or more DDL/SQL statements asynchronously without returning rows.
     ## @param sql: SQL statement string.
-    ## @returns Async task handle.
+    ## @returns Async task resolving to the integer status code.
     def exec(sql: str):
         return self.driver.exec(sql)
 
     ## Executes a parameterized `SELECT` query asynchronously and returns all matching row dicts.
     ## @param sql: Parameterized SQL query using `?` placeholders.
     ## @param params: Optional list of bound parameter values.
-    ## @returns Async task yielding a `list[dict]`.
+    ## @returns Async task resolving to a `list[dict]`.
     def query(sql: str, params = none):
         return self.driver.query(sql, params)
 
     ## Executes a parameterized `SELECT` query and returns the first row dict, or `none`.
     ## @param sql: Parameterized SQL query.
     ## @param params: Optional bound parameters.
-    ## @returns Async task yielding `dict | none`.
+    ## @returns Async task resolving to `dict | none`.
     def fetch_one(sql: str, params = none):
         return self.driver.fetch_one(sql, params)
 
     ## Executes a single parameterized `INSERT`, `UPDATE`, or `DELETE` statement asynchronously.
     ## @param sql: Parameterized SQL write statement.
     ## @param params: Optional bound parameters.
-    ## @returns Async task yielding affected row count / last insert ID.
+    ## @returns Async task resolving to `{"changes": int, "last_rowid": int}`.
     def execute(sql: str, params = none):
         return self.driver.execute(sql, params)
 
     ## Executes a parameterized write statement in a single batched transaction across `param_rows`.
     ## @param sql: Parameterized SQL statement.
     ## @param param_rows: List of parameter lists.
-    ## @returns Async task yielding total rows affected.
+    ## @returns Async task resolving to total rows executed.
     def execute_many(sql: str, param_rows: list):
         return self.driver.execute_many(sql, param_rows)
 
-    ## Runs `fn(db)` inside an atomic `BEGIN IMMEDIATE` / `COMMIT` transaction, rolling back automatically on error.
+    ## Runs `fn(db)` inside an exclusive `BEGIN IMMEDIATE` / `COMMIT` transaction with read-your-own-writes isolation.
     ## @param fn: Callback receiving `db`.
-    ## @returns Async task yielding the callback's return value.
+    ## @returns Async task resolving to the callback's return value (rolling back automatically on error).
     def atomic(fn):
         return async _atomic_sync(self, fn)
 
     ## Computes the SQL migration steps required to bring the live database in sync with `models` without applying them.
     ## @param models: List of `ModelSpec` definitions.
-    ## @returns Planned list of migration SQL statements.
+    ## @returns Async task resolving to a plan dictionary (`{"operations": list, "warnings": list}`).
     def plan_migrations(models: list):
         return _plan_migrations(self, models)
 
     ## Automatically creates missing tables, adds new columns/indexes, and records migration history safely.
     ## @param models: List of `ModelSpec` definitions.
-    ## @param allow_destructive: Set `true` to permit column/table drops (default `false`).
+    ## @param allow_destructive: Set `true` to permit column-dropping table rebuilds (default `false`).
     ## @param dry_run: Preview SQL without mutating the database (default `false`).
-    ## @returns Migration summary dictionary.
+    ## @returns Async task resolving to a migration summary dictionary.
     def auto_migrate(models: list, allow_destructive: bool = false, dry_run: bool = false):
         return _auto_migrate(self, models, allow_destructive, dry_run)
 
     ## Returns previously applied migration records stored in `_kiranadb_migrations`.
-    ## @returns List of migration history entries.
+    ## @returns Async task resolving to a `list` of migration history entries.
     def migration_history():
         return _migration_history(self)
 
     ## Forces a SQLite WAL checkpoint (`TRUNCATE`) to flush write-ahead log pages into the main database file.
+    ## @returns Async task resolving to the integer status code (`0` on success).
     def checkpoint():
         return self.driver.checkpoint()
 
     ## Deterministically closes all reader/writer connections in the SQLite pool.
+    ## @returns Async task resolving to `none`.
     def close():
         return self.driver.close()
 
 def _atomic_sync(db: Database, fn):
-    db.driver.exec_sync("BEGIN IMMEDIATE;")
+    tx_drv = db.driver.begin_tx_sync()
+    tx_db = Database(tx_drv)
     try:
-        res = fn(db)
-        db.driver.exec_sync("COMMIT;")
+        res = fn(tx_db)
+        tx_drv.commit_tx_sync()
+        tx_drv.close_tx_sync()
         return res
     except e:
-        try:
-            db.driver.exec_sync("ROLLBACK;")
-        except _:
-            pass
+        rb_note = tx_drv.abort_tx_sync()
+        if rb_note != "":
+            raise str(e) + rb_note
         raise e
 
 def _open_db_sync(path: str, readers: int, lib_path: str) -> Database:

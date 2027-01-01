@@ -1,51 +1,65 @@
-# KiranaDB — Pure-Async Django-Style SQLite ORM, Auto-Migrations & Zero-Copy BlobCache
+# KiranaDB — Pure-Async SQLite ORM, Auto-Migrations & Zero-Copy BlobCache for KiranaLang
 
-[![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-14b8a6.svg)](https://rvanveshana.github.io/kiranadb/) [![Sponsor: RV Anveshana](https://img.shields.io/badge/sponsor-RV%20Anveshana-8b5cf6.svg)](https://rvanveshana.com)
-
-**Author:** Ravikirana Byadarahalli · **Sponsor:** [RV Anveshana](https://rvanveshana.com) · **[Documentation & API Reference](https://rvanveshana.github.io/kiranadb/)**
-
+[![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-14b8a6.svg)](https://rvanveshana.github.io/kiranadb/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Engine: SQLite 3.55.0 WAL](https://img.shields.io/badge/SQLite-3.55.0%20WAL-0ea5e9.svg)](docs/architecture.md)
 [![Runtime: KiranaLang VM + AOT](https://img.shields.io/badge/KiranaLang-VM%20%2B%20Native%20AOT-10b981.svg)](https://rvanveshana.github.io/kiranalang/)
+[![Sponsor: RV Anveshana](https://img.shields.io/badge/sponsor-RV%20Anveshana-8b5cf6.svg)](https://rvanveshana.com)
 
-**KiranaDB** is a high-performance, zero-dependency, pure-async relational database engine and Django-inspired ORM for **KiranaLang** (backed by a lightweight native SQLite 3.55.0 WAL bridge written in Zig). It combines a vendored **SQLite 3.55.0 WAL connection pool** (`1 serialized writer + N concurrent readers`), a **declarative auto-migration engine (`auto_migrate`)**, an **immutable lazy `QuerySet` API**, and a **zero-copy LRU `BlobCache`** — with a clean C-ABI reusable from KiranaLang, Python, C, Rust, and Zig.
+**Author:** Ravikirana Byadarahalli · **Sponsor:** [RV Anveshana](https://rvanveshana.com) · **[Full Documentation & API Reference](https://rvanveshana.github.io/kiranadb/)**
+
+**KiranaDB** is an embedded, pure-async relational database engine and Django-inspired ORM built for **KiranaLang**. It pairs a vendored **SQLite 3.55.0** amalgamation (compiled with `WAL`, `FTS5`, `JSON1`, `R-Tree`, and strict `SQLITE_DQS=0`) with a lightweight Zig native bridge exposing a **1-writer / N-reader connection pool**, **thread- and M:N-task-isolated transactions with read-your-own-writes**, a **declarative auto-migration engine**, and a **restart-safe zero-copy LRU `BlobCache`**.
+
+Because the native core compiles down to a single ~1.7 MB shared library (`kiranadb.dll`, `libkiranadb.so`, or `libkiranadb.dylib`) with a flat C-ABI (`include/kiranadb.h`), it runs identically on the KiranaLang VM, standalone Native AOT executables, and polyglot C/Python/Rust/Zig hosts.
 
 ---
 
-## Why KiranaDB?
+## Why Teams Choose KiranaDB
+
+Most embedded SQLite wrappers share a single connection behind a coarse lock, stall UI threads during bulk writes, or leave schema migrations and binary caching to ad-hoc glue code. KiranaDB handles the hard systems details out of the box:
 
 | Capability | KiranaDB | Python `sqlite3` | SQLAlchemy + Alembic | Django ORM |
 | :--- | :---: | :---: | :---: | :---: |
-| **Zero-dependency single native library (~1.7 MB)** | **Yes** | Built-in (no ORM) | External packages | Full web framework |
-| **Pure-async non-blocking WAL pool** | **1 Writer + N Readers** | Blocking by default | Extra async driver | Async wrappers |
-| **Declarative auto-migrations (`auto_migrate`)** | **Built-in** | Manual SQL | Manual Alembic scripts | `makemigrations` CLI |
-| **Destructive column drop guard** | **Built-in** | No | Manual review | Manual review |
-| **Zero-copy binary `BlobCache` with SQL LRU** | **Built-in** | Manual | No | External cache |
-| **Native AOT `.exe` compatible** | **Yes** | No | No | No |
+| **Single-file zero-dependency native core (~1.7 MB)** | **Yes** | Built-in (no ORM) | External packages | Full web framework |
+| **Pure-async WAL pool (`1 Writer + N Readers`)** | **Built-in** | Blocking by default | External async driver | Async wrappers |
+| **Read-your-own-writes atomic transactions** | **Built-in** | Single-conn only | Session-managed | Transaction blocks |
+| **Declarative schema diffing (`auto_migrate`)** | **Built-in** | Manual SQL | Manual migration scripts | `makemigrations` CLI |
+| **Destructive column drop protection** | **Built-in** | No | Manual review | Manual review |
+| **SQL injection allowlist & identifier escaping** | **Enforced** | Manual | Parameterized | Parameterized |
+| **Zero-copy SQLite WAL LRU `BlobCache`** | **Built-in** | Manual | No | External cache |
+| **KiranaLang VM + Native AOT `.exe` parity** | **Yes** | No | No | No |
 
 ---
 
-## Architecture Overview
+## Architecture at a Glance
 
 ```mermaid
 flowchart LR
-    App["KiranaLang App (VM / AOT .exe)"] --> ORM["Django-Style ORM & QuerySet"]
-    App --> Migrator["Auto-Migration Engine"]
+    App["KiranaLang App (VM / Native AOT)"] --> ORM["Declarative ORM & QuerySet"]
+    App --> Migrator["Declarative Auto-Migrator"]
     App --> Cache["Zero-Copy LRU BlobCache"]
     ORM --> Pool["Native WAL Pool (kiranadb.dll / .so / .dylib)"]
     Migrator --> Pool
     Cache --> Pool
-    Pool --> W["1 Serialized Writer Conn"]
-    Pool --> R["N Concurrent Reader Conns"]
-    W --> SQLite["Vendored SQLite 3.55.0 (WAL + mmap + FTS5 + JSON1)"]
+    Pool --> W["1 Serialized Writer + TxHandle Gate"]
+    Pool --> R["N Concurrent WAL Reader Slots (0..16)"]
+    W --> SQLite["Vendored SQLite 3.55.0 (WAL + mmap + FTS5 + JSON1 + DQS=0)"]
     R --> SQLite
 ```
+
+Key architectural guarantees:
+- **Zero spinlock CPU burn**: All pool and cache locks use OS kernel-blocking gates (`SRWLOCK` + `CONDITION_VARIABLE` on Windows; futex/ulock `std.Io.Mutex` + `Condition` on Linux and macOS) safe across M:N cooperative task migrations.
+- **Read-your-own-writes in `db.atomic()`**: Scoped native transaction tokens (`kdb_tx_begin`) pin all reads and writes inside a transaction to the writer while concurrent readers on the outer pool continue reading committed snapshots in parallel.
+- **Safe statement routing**: Leading SQL comments (`--`, `/* ... */`) are stripped and `sqlite3_stmt_readonly()` is verified before dispatching to readers, so writable CTEs (`WITH ... INSERT/UPDATE/DELETE`) always execute on the writer.
+- **Defense-in-depth SQLi hardening**: Every `QuerySet` operator, `select()` projection, and `ForeignKey(on_delete=...)` action is checked against a strict allowlist; every identifier is escaped via `quote_ident`, and `contains` / `startswith` escape `%`, `_`, and `\` with `LIKE ? ESCAPE '\'`.
+- **Restart-safe `BlobCache` LRU**: Configures 8 KB pages before WAL initialization, seeds the monotonic LRU tick from `MAX(last_accessed) + 1` on reopen, automatically evicts LRU entries inside a transaction when exceeding `max_mb`, and handles concurrent TOCTOU size changes without truncation.
 
 ---
 
 ## Quick Start
 
 ```kirana
+# kirana: language=en
 from kiranadb import (
     open_db, define_model,
     TextField, IntField, BoolField, JsonField
@@ -60,55 +74,63 @@ Photo = define_model("photos", {
 })
 
 db = await open_db("studio.db", readers=4)
-await db.auto_migrate([Photo])
+try:
+    await db.auto_migrate([Photo])
 
-await db.objects(Photo).create({
-    "id": "p1",
-    "filename": "IMG_001.CR3",
-    "status": 1,
-    "starred": true,
-    "edits": {"exposure": 0.35}
-})
+    await db.objects(Photo).create({
+        "id": "p1",
+        "filename": "IMG_001.CR3",
+        "status": 1,
+        "starred": true,
+        "edits": {"exposure": 0.35}
+    })
 
-keepers = await db.objects(Photo).filter("status", "=", 1).order_by("-starred").all()
-print("Keepers:", keepers.length(), "| Top file:", keepers[0].get("filename"))
+    # Concurrent reads fan out across the WAL reader pool
+    t_exists = db.objects(Photo).filter("status", "=", 1).exists()
+    t_keepers = db.objects(Photo).filter("status", "=", 1).order_by("-starred").all()
 
-await db.close()
+    if await t_exists:
+        keepers = await t_keepers
+        print("Keepers:", keepers.length(), "| Top file:", keepers[0].get("filename"))
+finally:
+    await db.close()
 ```
 
 ---
 
-## Documentation
+## Documentation Guides
 
-| Guide | Description |
+| Guide | What You Will Learn |
 | :--- | :--- |
-| [Getting Started & Connections](docs/getting-started-and-connections.md) | Installation, native library discovery, WAL pool (`open_db`), `:memory:` test DBs, `checkpoint()`, `close()`, and error handling |
-| [Models & Fields Reference](docs/models-and-fields.md) | Complete guide to all 8 field types (`IntField`, `FloatField`, `TextField`, `BoolField`, `BlobField`, `JsonField`, `DateTimeField`, `ForeignKey`), `define_model()`, and `composite_indexes` |
-| [QuerySet, CRUD & Transactions](docs/queryset-and-crud.md) | Every lookup operator, chaining, terminal queries, bulk mutations, `Record` methods, `db.atomic()`, and raw parameterized SQL |
-| [Auto-Migrations Internals](docs/auto-migrations-internals.md) | Declarative schema diffing, SQLite introspection, atomic `__kdb_tmp_*` table rebuilds, `_kiranadb_migrations` history, and CI safety workflows |
-| [BlobCache & Performance Tuning](docs/blob-cache-and-performance.md) | Complete `BlobCache` API (`put`/`fetch`/`evict_lru`/`stats` + sync variants), WAL pool sizing, bulk batching, and indexing strategy |
-| [Architecture & Concurrency](docs/architecture.md) | Layered architecture, 1-writer/N-reader WAL routing, compiled SQLite 3.55.0 features, and polyglot C-ABI |
-| [Use Cases & Advantages](docs/use-cases-and-advantages.md) | Creative studio DAMs, local-first AI catalogs, binary thumbnail caching, and cross-language embedded apps |
+| [Getting Started & Connections](docs/getting-started-and-connections.md) | Installation, `kirana.ffi.open("kiranadb")` discovery, WAL pool configuration, `:memory:` tests, `checkpoint()`, `close()`, and error diagnostics |
+| [Models & Fields Reference](docs/models-and-fields.md) | All 8 field factories (`IntField`, `FloatField`, `TextField`, `BoolField`, `BlobField`, `JsonField`, `DateTimeField`, `ForeignKey`), `define_model()`, `composite_indexes`, and strict DDL quoting |
+| [QuerySet, CRUD & Transactions](docs/queryset-and-crud.md) | Allowlisted lookup operators, LIKE escaping, partial `.select().values()`, validated `bulk_create`, active-record `Record`, read-your-own-writes `db.atomic()`, and raw SQL / FTS5 / JSON1 |
+| [Auto-Migrations Internals](docs/auto-migrations-internals.md) | Schema diffing (type, PK, nullability, and default changes), shadow-table rebuilds, destructive drop guards with safe additive fallbacks, and `_kiranadb_migrations` |
+| [BlobCache & Performance Tuning](docs/blob-cache-and-performance.md) | Complete `BlobCache` async & sync API, automatic & explicit LRU eviction, restart-safe ticks, WAL reader sizing, chunked batching, and `EXPLAIN QUERY PLAN` |
+| [Architecture & Concurrency](docs/architecture.md) | Layered architecture, OS-backed gates, `TxHandle` isolation, `sqlite3_stmt_readonly` routing, thread-local errors, and C-ABI (`include/kiranadb.h`) |
+| [Use Cases & Advantages](docs/use-cases-and-advantages.md) | Creative desktop DAMs, local-first AI/RAG apps, developer telemetry tools, and cross-language embedded services |
 
 ---
 
-## Build & Test
+## Build & Test from Source
 
 ```powershell
-# Compile vendored SQLite 3.55.0 + native WAL pool to ReleaseFast shared library
-zig build -Doptimize=ReleaseFast
+# 1. Build vendored SQLite 3.55.0 + native WAL pool (ReleaseSafe)
+zig build -Doptimize=ReleaseSafe
+
+# 2. Run native Zig unit tests (WAL pool, concurrency, transactions, BlobCache)
 zig build test
 
-# Run KiranaLang VM & Native AOT test suites
-$env:KIRANA_LIB_DIRS = "lib"
-kirana run tests/orm_async_test.krn
-kirana run tests/automigrate_test.krn
-kirana run tests/blob_cache_test.krn
+# 3. Run full KiranaLang test suite (ORM, AutoMigrator, BlobCache, on-disk hardening)
+kirana test
+
+# 4. Verify source file size budgets (.krn <= 450 lines, .zig <= 800 lines)
+./tools/check_src_sizes.ps1
 ```
 
 ---
 
-## Part of the KiranaLang Official Ecosystem
+## Part of the KiranaLang Ecosystem
 
 - [KiranaLang](https://github.com/rvanveshana/kiranalang) — Pythonic language with VM & 100% Native AOT parity
 - [KiranaUI](https://github.com/rvanveshana/kiranaui) — Zero-WebView reactive CSS native desktop UI engine
@@ -119,23 +141,13 @@ kirana run tests/blob_cache_test.krn
 
 ---
 
-## Documentation, Author & Sponsor
+## Sponsors & Contributing
 
-- **Documentation & API Reference**: [https://rvanveshana.github.io/kiranadb/](https://rvanveshana.github.io/kiranadb/)
-- **Author**: Ravikirana Byadarahalli
-- **Sponsored by**: **[RV Anveshana](https://rvanveshana.com)** ([https://rvanveshana.com](https://rvanveshana.com))
-- **License**: MIT
----
+**KiranaDB** is independent open-source software maintained by **Ravikirana Byadarahalli** under the **MIT License** ([LICENSE](LICENSE)).
 
-## Sponsors & Support
-
-**KiranaDB** is free, open-source software maintained independently by **Ravikirana Byadarahalli**. Sponsors receive visible logo, name, and link credit across our documentation sites, repository READMEs, and releases.
-
-| Tier | Sponsors | How to Sponsor |
+| Tier | Sponsors | Support |
 | :--- | :--- | :--- |
-| **Founding & Platinum** | **[RV Anveshana](https://rvanveshana.com)** — *Open-Source Systems & AI Research* | [Contact RV Anveshana](https://rvanveshana.com/contact/) *(corporate sponsorship, invoices & priority support)* |
-| **Gold & Community Backers** | *Your name or company logo here!* | [Support via Razorpay (UPI / Card)](https://razorpay.me/@ravikiranabyadarahalli) |
+| **Founding & Platinum** | **[RV Anveshana](https://rvanveshana.com)** — *Open-Source Systems & AI Research* | [Corporate Sponsorship](https://rvanveshana.com/contact/) |
+| **Gold & Community Backers** | *Your name or company logo here* | [Support via Razorpay (UPI / Card)](https://razorpay.me/@ravikiranabyadarahalli) |
 
-## Contributing
-
-Contributions of every kind — bug fixes, new features, tests, benchmarks, documentation improvements, and examples — are warmly welcomed! See **[CONTRIBUTING.md](CONTRIBUTING.md)** to get started, or support the project for free by starring the repository and sharing your feedback.
+Bug reports, benchmarks, documentation improvements, and pull requests are always welcome — see **[CONTRIBUTING.md](CONTRIBUTING.md)** to get started.

@@ -1,11 +1,27 @@
 # kirana: language=en
 ## kiranadb.fields — Django-style declarative ORM Field descriptors.
 ##
-## Defines the `Field` column descriptor and convenience factory functions
-## (`IntField`, `FloatField`, `TextField`, `BoolField`, `BlobField`, `JsonField`,
-## `DateTimeField`, `ForeignKey`) for SQLite DDL generation and value serialization.
+## Defines the `Field` column descriptor, safe SQLite identifier quoting (`quote_ident`),
+## and convenience factory functions (`IntField`, `FloatField`, `TextField`, `BoolField`,
+## `BlobField`, `JsonField`, `DateTimeField`, `ForeignKey`) for SQLite DDL generation
+## and typed value serialization.
 
 from kirana.json import encode as json_encode, decode as json_decode
+
+## Safely double-quotes a SQLite identifier, escaping embedded `"` characters as `""`.
+## @param name: Unquoted SQLite table, column, or index identifier.
+## @returns Double-quoted SQLite identifier string (raises if `name` is empty).
+def quote_ident(name: str) -> str:
+    if name == "":
+        raise "KiranaDB: SQL identifier cannot be empty"
+    return '"' + name.replace('"', '""') + '"'
+
+def _validate_on_delete(action: str) -> str:
+    norm = str(action).strip().upper()
+    if (norm == "NO ACTION" or norm == "RESTRICT" or norm == "SET NULL"
+            or norm == "SET DEFAULT" or norm == "CASCADE"):
+        return norm
+    raise "KiranaDB: invalid foreign key on_delete action '" + str(action) + "'"
 
 ## Declarative column schema descriptor controlling SQLite DDL generation and value conversion.
 class Field:
@@ -35,7 +51,7 @@ class Field:
         self.has_default = has_default
         self.ref_table = ref_table
         self.ref_col = ref_col
-        self.on_delete = on_delete
+        self.on_delete = _validate_on_delete(on_delete)
 
     ## Maps this field's logical `kind` to its SQLite storage affinity type.
     ## @returns One of `"INTEGER"`, `"REAL"`, `"BLOB"`, or `"TEXT"`.
@@ -69,7 +85,7 @@ class Field:
     ## @param col_name: Column name to quote and define.
     ## @returns SQLite column definition string including type, constraints, default, and foreign key clause.
     def column_ddl(col_name: str) -> str:
-        parts = ['"' + col_name + '"', self.sql_type()]
+        parts = [quote_ident(col_name), self.sql_type()]
         if self.primary_key:
             if self.auto_increment and self.sql_type() == "INTEGER":
                 parts.append("PRIMARY KEY AUTOINCREMENT")
@@ -83,7 +99,10 @@ class Field:
             if self.has_default:
                 parts.append("DEFAULT " + self.default_sql())
         if self.ref_table != "":
-            parts.append('REFERENCES "' + self.ref_table + '"("' + self.ref_col + '") ON DELETE ' + self.on_delete)
+            parts.append(
+                "REFERENCES " + quote_ident(self.ref_table) + "(" + quote_ident(self.ref_col)
+                + ") ON DELETE " + self.on_delete
+            )
         return " ".join(parts)
 
     ## Converts a Kirana runtime value into its SQLite bind representation.
@@ -122,7 +141,7 @@ class Field:
 ## @param index: Create a secondary B-tree index (default `false`).
 ## @param default: Optional default integer value (default `none`).
 ## @returns Configured `Field` instance of kind `"int"`.
-def IntField(primary_key: bool = false, auto_increment: bool = false,
+def IntField(primary_key: bool = false, auto_increment: bool = false,  # kiranalint: ignore W005
              nullable: bool = false, unique: bool = false, index: bool = false,
              default = none) -> Field:
     hd = default != none or nullable
@@ -134,7 +153,7 @@ def IntField(primary_key: bool = false, auto_increment: bool = false,
 ## @param index: Create a secondary B-tree index (default `false`).
 ## @param default: Optional default float value (default `none`).
 ## @returns Configured `Field` instance of kind `"float"`.
-def FloatField(nullable: bool = false, unique: bool = false, index: bool = false,
+def FloatField(nullable: bool = false, unique: bool = false, index: bool = false,  # kiranalint: ignore W005
                default = none) -> Field:
     hd = default != none or nullable
     return Field("float", false, false, nullable, unique, index, default, hd)
@@ -146,7 +165,7 @@ def FloatField(nullable: bool = false, unique: bool = false, index: bool = false
 ## @param index: Create a secondary B-tree index (default `false`).
 ## @param default: Optional default string value (default `none`).
 ## @returns Configured `Field` instance of kind `"text"`.
-def TextField(primary_key: bool = false, nullable: bool = false, unique: bool = false,
+def TextField(primary_key: bool = false, nullable: bool = false, unique: bool = false,  # kiranalint: ignore W005
               index: bool = false, default = none) -> Field:
     hd = default != none or nullable
     return Field("text", primary_key, false, nullable, unique, index, default, hd)
@@ -156,20 +175,20 @@ def TextField(primary_key: bool = false, nullable: bool = false, unique: bool = 
 ## @param index: Create a secondary B-tree index (default `false`).
 ## @param default: Default boolean value (default `false`).
 ## @returns Configured `Field` instance of kind `"bool"`.
-def BoolField(nullable: bool = false, index: bool = false, default = false) -> Field:
+def BoolField(nullable: bool = false, index: bool = false, default = false) -> Field:  # kiranalint: ignore W005
     return Field("bool", false, false, nullable, false, index, default, true)
 
 ## Creates a binary `BLOB` column field specification.
 ## @param nullable: Allow `NULL` values (default `true`).
 ## @returns Configured `Field` instance of kind `"blob"`.
-def BlobField(nullable: bool = true) -> Field:
+def BlobField(nullable: bool = true) -> Field:  # kiranalint: ignore W005
     return Field("blob", false, false, nullable, false, false, none, nullable)
 
 ## Creates a JSON column field specification stored as `TEXT` and auto-serialized via `kirana.json`.
 ## @param nullable: Allow `NULL` values (default `false`).
 ## @param default: Optional default value; defaults to `{}` when `none` and `nullable` is `false`.
 ## @returns Configured `Field` instance of kind `"json"`.
-def JsonField(nullable: bool = false, default = none) -> Field:
+def JsonField(nullable: bool = false, default = none) -> Field:  # kiranalint: ignore W005
     d = default
     if d is none and not nullable:
         d = {}
@@ -180,7 +199,7 @@ def JsonField(nullable: bool = false, default = none) -> Field:
 ## @param index: Create a secondary B-tree index (default `false`).
 ## @param default: Default timestamp integer value (default `0`).
 ## @returns Configured `Field` instance of kind `"datetime"`.
-def DateTimeField(nullable: bool = false, index: bool = false, default = 0) -> Field:
+def DateTimeField(nullable: bool = false, index: bool = false, default = 0) -> Field:  # kiranalint: ignore W005
     return Field("datetime", false, false, nullable, false, index, default, true)
 
 ## Creates a foreign key column field specification referencing `ref_table(ref_col)`.
@@ -189,9 +208,9 @@ def DateTimeField(nullable: bool = false, index: bool = false, default = 0) -> F
 ## @param kind: Logical column type matching the referenced key (default `"text"`).
 ## @param nullable: Allow `NULL` values (default `true`).
 ## @param index: Automatically create a secondary index on the foreign key column (default `true`).
-## @param on_delete: SQLite `ON DELETE` referential action (default `"SET NULL"`).
+## @param on_delete: SQLite `ON DELETE` referential action (`"NO ACTION"`, `"RESTRICT"`, `"SET NULL"`, `"SET DEFAULT"`, `"CASCADE"`).
 ## @returns Configured `Field` instance with foreign key metadata.
-def ForeignKey(ref_table: str, ref_col: str = "id", kind: str = "text",
+def ForeignKey(ref_table: str, ref_col: str = "id", kind: str = "text",  # kiranalint: ignore W005
                nullable: bool = true, index: bool = true,
                on_delete: str = "SET NULL") -> Field:
     return Field(kind, false, false, nullable, false, index, none, nullable, ref_table, ref_col, on_delete)
