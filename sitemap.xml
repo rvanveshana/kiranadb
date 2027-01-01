@@ -1,12 +1,18 @@
 <?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
 <url><loc>https://rvanveshana.github.io/kiranadb/latest/</loc><priority>1.0</priority></url>
-<url><loc>https://rvanveshana.github.io/kiranadb/latest/guides/architecture/</loc><priority>0.8</priority></url>
-<url><loc>https://rvanveshana.github.io/kiranadb/latest/guides/auto-migrations-internals/</loc><priority>0.8</priority></url>
-<url><loc>https://rvanveshana.github.io/kiranadb/latest/guides/blob-cache-and-performance/</loc><priority>0.8</priority></url>
-<url><loc>https://rvanveshana.github.io/kiranadb/latest/guides/getting-started-and-connections/</loc><priority>0.8</priority></url>
-<url><loc>https://rvanveshana.github.io/kiranadb/latest/guides/models-and-fields/</loc><priority>0.8</priority></url>
-<url><loc>https://rvanveshana.github.io/kiranadb/latest/guides/queryset-and-crud/</loc><priority>0.8</priority></url>
-<url><loc>https://rvanveshana.github.io/kiranadb/latest/guides/use-cases-and-advantages/</loc><priority>0.8</priority></url>
+<url><loc>https://rvanveshana.github.io/kiranadb/latest/guides/tutorials-01-first-models-and-crud/</loc><priority>0.8</priority></url>
+<url><loc>https://rvanveshana.github.io/kiranadb/latest/guides/tutorials-02-queries-relations-and-blobcache/</loc><priority>0.8</priority></url>
+<url><loc>https://rvanveshana.github.io/kiranadb/latest/guides/how-to-evolve-schemas-safely/</loc><priority>0.8</priority></url>
+<url><loc>https://rvanveshana.github.io/kiranadb/latest/guides/how-to-handle-errors-and-transactions/</loc><priority>0.8</priority></url>
+<url><loc>https://rvanveshana.github.io/kiranadb/latest/guides/how-to-manage-connections-and-wal/</loc><priority>0.8</priority></url>
+<url><loc>https://rvanveshana.github.io/kiranadb/latest/guides/how-to-tune-blob-cache-and-performance/</loc><priority>0.8</priority></url>
+<url><loc>https://rvanveshana.github.io/kiranadb/latest/guides/how-to-write-complex-queries/</loc><priority>0.8</priority></url>
+<url><loc>https://rvanveshana.github.io/kiranadb/latest/guides/topics-architecture-and-sqlite-engine/</loc><priority>0.8</priority></url>
+<url><loc>https://rvanveshana.github.io/kiranadb/latest/guides/topics-auto-migration-internals/</loc><priority>0.8</priority></url>
+<url><loc>https://rvanveshana.github.io/kiranadb/latest/guides/topics-queryset-evaluation-model/</loc><priority>0.8</priority></url>
+<url><loc>https://rvanveshana.github.io/kiranadb/latest/guides/reference-blob-cache-and-driver-api/</loc><priority>0.8</priority></url>
+<url><loc>https://rvanveshana.github.io/kiranadb/latest/guides/reference-models-and-fields/</loc><priority>0.8</priority></url>
+<url><loc>https://rvanveshana.github.io/kiranadb/latest/guides/reference-queryset-api/</loc><priority>0.8</priority></url>
 <url><loc>https://rvanveshana.github.io/kiranadb/latest/api/kiranadb-blob-cache/</loc><priority>0.8</priority></url>
 <url><loc>https://rvanveshana.github.io/kiranadb/latest/api/kiranadb-driver/</loc><priority>0.8</priority></url>
 <url><loc>https://rvanveshana.github.io/kiranadb/latest/api/kiranadb-fields/</loc><priority>0.8</priority></url>
