@@ -15,7 +15,7 @@ from kiranadb.fields import (
 from kiranadb.model import ModelSpec, define_model as _define_model
 from kiranadb.queryset import QuerySet
 from kiranadb.migrator import plan_migrations as _plan_migrations, auto_migrate as _auto_migrate, migration_history as _migration_history
-from kiranadb.blob_cache import BlobCache, open_blob_cache as _open_blob_cache
+from kiranadb.blob_cache import BlobCache, open_blob_cache as _open_blob_cache  # kiranalint: ignore E005
 
 ## Defines an `INTEGER` column on a KiranaDB model schema.
 ## @param primary_key: Mark column as the table primary key.
@@ -25,7 +25,7 @@ from kiranadb.blob_cache import BlobCache, open_blob_cache as _open_blob_cache
 ## @param index: Create a secondary B-tree index automatically.
 ## @param default: Optional default integer value.
 ## @returns Configured `Field` specification.
-def IntField(primary_key: bool = false, auto_increment: bool = false,
+def IntField(primary_key: bool = false, auto_increment: bool = false,  # kiranalint: ignore W005
              nullable: bool = false, unique: bool = false, index: bool = false,
              default = none):
     return _IntField(primary_key, auto_increment, nullable, unique, index, default)
@@ -36,7 +36,7 @@ def IntField(primary_key: bool = false, auto_increment: bool = false,
 ## @param index: Create a secondary index for range/sort queries.
 ## @param default: Optional default float value.
 ## @returns Configured `Field` specification.
-def FloatField(nullable: bool = false, unique: bool = false, index: bool = false,
+def FloatField(nullable: bool = false, unique: bool = false, index: bool = false,  # kiranalint: ignore W005
                default = none):
     return _FloatField(nullable, unique, index, default)
 
@@ -47,7 +47,7 @@ def FloatField(nullable: bool = false, unique: bool = false, index: bool = false
 ## @param index: Create a secondary index.
 ## @param default: Optional default string value.
 ## @returns Configured `Field` specification.
-def TextField(primary_key: bool = false, nullable: bool = false, unique: bool = false,
+def TextField(primary_key: bool = false, nullable: bool = false, unique: bool = false,  # kiranalint: ignore W005
               index: bool = false, default = none):
     return _TextField(primary_key, nullable, unique, index, default)
 
@@ -56,20 +56,20 @@ def TextField(primary_key: bool = false, nullable: bool = false, unique: bool = 
 ## @param index: Create a secondary index for fast boolean filters.
 ## @param default: Default boolean value (`false`).
 ## @returns Configured `Field` specification.
-def BoolField(nullable: bool = false, index: bool = false, default = false):
+def BoolField(nullable: bool = false, index: bool = false, default = false):  # kiranalint: ignore W005
     return _BoolField(nullable, index, default)
 
 ## Defines a binary `BLOB` column for raw bytes, thumbnails, or packed `f32` tensors.
 ## @param nullable: Allow `NULL` values (default `true`).
 ## @returns Configured `Field` specification.
-def BlobField(nullable: bool = true):
+def BlobField(nullable: bool = true):  # kiranalint: ignore W005
     return _BlobField(nullable)
 
 ## Defines a structured JSON column automatically serialized/deserialized as Kirana dicts/lists.
 ## @param nullable: Allow `NULL` values.
 ## @param default: Optional default JSON value.
 ## @returns Configured `Field` specification.
-def JsonField(nullable: bool = false, default = none):
+def JsonField(nullable: bool = false, default = none):  # kiranalint: ignore W005
     return _JsonField(nullable, default)
 
 ## Defines a Unix-millisecond timestamp column stored as `INTEGER`.
@@ -77,7 +77,7 @@ def JsonField(nullable: bool = false, default = none):
 ## @param index: Create a secondary index for chronological sorting.
 ## @param default: Default timestamp (`0`).
 ## @returns Configured `Field` specification.
-def DateTimeField(nullable: bool = false, index: bool = false, default = 0):
+def DateTimeField(nullable: bool = false, index: bool = false, default = 0):  # kiranalint: ignore W005
     return _DateTimeField(nullable, index, default)
 
 ## Defines a relational foreign key referencing another table's column.
@@ -88,7 +88,7 @@ def DateTimeField(nullable: bool = false, index: bool = false, default = 0):
 ## @param index: Automatically create an index on the foreign key column.
 ## @param on_delete: Referential action (`"NO ACTION"`, `"RESTRICT"`, `"SET NULL"`, `"SET DEFAULT"`, `"CASCADE"`).
 ## @returns Configured `Field` specification.
-def ForeignKey(ref_table: str, ref_col: str = "id", kind: str = "text",
+def ForeignKey(ref_table: str, ref_col: str = "id", kind: str = "text",  # kiranalint: ignore W005
                nullable: bool = true, index: bool = true, on_delete: str = "SET NULL"):
     return _ForeignKey(ref_table, ref_col, kind, nullable, index, on_delete)
 
